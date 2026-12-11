@@ -8,7 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.7.3] - 2026-09-18
+## [0.7.3] - 2026-12-12
+
+### Changed
+
+- Bumped dependencies to their latest releases: `regex` 1.13.1 → 1.13.2,
+  `serde` 1.0.229 → 1.0.230, `serde_json` 1.0.151 → 1.0.157,
+  `thiserror` 2.0.20 → 2.0.21, `chrono` 0.4.45 → 0.4.46,
+  `anyhow` 1.0.104 → 1.0.105, and the dev-dependency `walkdir` 2.5.0 → 3.1.0.
 
 ### Added
 
@@ -44,6 +51,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or non-scalar reference is now simply a non-match for that reference: the
   remaining references are still tried (OR), `|all` still fails as before, and
   `|neq` inverts a stable result.
+
+- **Correlation rules referred to base rules only by title.** The engine now
+  resolves `rules` and `aliases` by base rule ID or name and supports legacy
+  titles. A title overlapping another rule's name can no longer cause one
+  rule to satisfy two distinct steps.
+
+- **One event without a `group-by` field failed the whole correlation run.**
+  `process_events` returned `Field '...' not found in event` for every rule,
+  hiding all results. Missing and null group keys now skip only the affected
+  event. Null values also no longer increase `value_count`.
+
+- **`temporal_ordered` rejected repeated sequences.** A bucket failed whenever
+  a referenced rule matched again after a later one, so `A, B, A` never fired.
+  Ordered results now include all events that participate in a complete
+  sequence. Unrelated hits can no longer shift the last matching timestamp.
+
+- **A zero or overflowing correlation timespan could panic.** The engine
+  returns an error for durations outside the positive range of signed
+  64-bit seconds.
 
 ## [0.7.2] - 2026-09-18
 
