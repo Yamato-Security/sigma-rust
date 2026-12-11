@@ -17,7 +17,7 @@ A Rust library for parsing and evaluating Sigma rules to create custom detection
 > [release tag](https://github.com/Yamato-Security/sigma-rust/releases):
 >
 > ```toml
-> sigma-rust = { git = "https://github.com/Yamato-Security/sigma-rust", tag = "v0.7.3" }
+> sigma-rust = { git = "https://github.com/Yamato-Security/sigma-rust", tag = "v0.7.4" }
 > ```
 
 ## Features
@@ -40,7 +40,7 @@ This fork builds on [`jopohl/sigma-rust`](https://github.com/jopohl/sigma-rust) 
 (Rust edition 2021, the `serde_norway` YAML backend, and **no correlation support**). The
 notable differences are:
 
-| Area | Upstream `jopohl/sigma-rust` `v0.7.0` | This fork (`v0.7.3`) |
+| Area | Upstream `jopohl/sigma-rust` `v0.7.0` | This fork (`v0.7.4`) |
 |---|---|---|
 | **Sigma correlation rules** | not supported | **supported** — `event_count`, `value_count`, `temporal`, and `temporal_ordered` correlations over a stream of timestamped events, via a new `correlation` module (`CorrelationEngine`, `SigmaCorrelationRule`, `TimestampedEvent`, `parse_rules_from_yaml`, `correlation_rule_from_yaml`) |
 | **Rust edition / MSRV** | edition 2021, MSRV 1.81 | **edition 2024, MSRV 1.86** |
@@ -171,13 +171,22 @@ condition: 1 of them
 
 Beyond single rules, this fork evaluates
 [Sigma correlation rules](https://github.com/SigmaHQ/sigma-specification/blob/main/specification/sigma-correlation-rules-specification.md)
-over a stream of timestamped events. Parse a document of base rules and
-correlation rules with `parse_rules_from_yaml`, feed `TimestampedEvent`s to a
-`CorrelationEngine`, and it emits a result whenever a correlation
-(`event_count`, `value_count`, `temporal`, or `temporal_ordered`) fires.
-Correlations refer to base rules by `name`, `id` or title, and group events in
-fixed time buckets of the rule's `timespan`, as pySigma's Splunk backend does
-with `bin _time`. An event without one of the `group-by` fields is left out.
+over a stream of timestamped events. Parse a document with `parse_rules_from_yaml`,
+register its base and correlation rules with a `CorrelationEngine`, and pass the
+base-rule hits to `process_events` as `TimestampedEvent`s. Check `result.matched`
+for each group.
+
+- Use the base rule's `id` or `name` in `rules` and `aliases`. Unique titles also
+  work for older rules. Register all base rules with `add_base_rule` so a title
+  cannot take the place of a named rule with no hits in this batch.
+- Groups use fixed time buckets of the rule's positive `timespan` (e.g. `5m`).
+  Events with a missing or null `group-by` field are skipped. `event_count`
+  counts the remaining events and `value_count` counts distinct non-null values.
+- `temporal` requires every referenced rule in the group. `temporal_ordered`
+  also requires the specified order. Its matched `events` include every member
+  of a complete sequence. For example, with `[A, B]` and input `B, A, B, A`,
+  only the middle two events contribute to the match.
+
 See
 [`examples/detect_correlation.rs`](examples/detect_correlation.rs) for a
 complete, runnable example.

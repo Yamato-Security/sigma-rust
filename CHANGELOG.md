@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-12
+
+### Fixed
+
+- **Correlation rules referred to base rules only by title.** The engine now
+  resolves `rules` and `aliases` by base rule ID or name and supports legacy
+  titles. A title overlapping another rule's name can no longer cause one
+  rule to satisfy two distinct steps.
+
+- **One event without a `group-by` field failed the whole correlation run.**
+  `process_events` returned `Field '...' not found in event` for every rule,
+  hiding all results. Missing and null group keys now skip only the affected
+  event. Null values also no longer increase `value_count`.
+
+- **`temporal_ordered` rejected repeated sequences.** A bucket failed whenever
+  a referenced rule matched again after a later one, so `A, B, A` never fired.
+  Ordered results now include all events that participate in a complete
+  sequence. Unrelated hits can no longer shift the last matching timestamp.
+
+- **A zero or overflowing correlation timespan could panic.** The engine
+  returns an error for durations outside the positive range of signed
+  64-bit seconds.
+
 ## [0.7.3] - 2026-09-18
 
 ### Added
@@ -44,23 +67,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or non-scalar reference is now simply a non-match for that reference: the
   remaining references are still tried (OR), `|all` still fails as before, and
   `|neq` inverts a stable result.
-
-- **Correlation rules referred to base rules only by title.** The
-  [correlation specification](https://github.com/SigmaHQ/sigma-specification/blob/main/specification/sigma-correlation-rules-specification.md)
-  lists base rules in `rules` (and keys `aliases`) by their `name` or `id`, so
-  a conformant correlation never fired. Entries now match a base rule's `name`,
-  `id` or title, so existing title references keep working.
-
-- **One event without a `group-by` field failed the whole correlation run.**
-  `process_events` returned `Field '...' not found in event` for every rule,
-  hiding all results. Such an event belongs to no group and is now left out,
-  as Splunk's `stats ... by` leaves out events without a value for a `by`
-  field.
-
-- **`temporal_ordered` rejected repeated sequences.** A bucket failed whenever
-  a referenced rule matched again after a later one, so `A, B, A` never fired.
-  The rules now only have to match in the listed order somewhere in the
-  bucket, with other events before, between and after them.
 
 ## [0.7.2] - 2026-09-18
 
@@ -148,8 +154,9 @@ Releases before `0.7.0` predate this changelog. See the
   `0.4.0` — 2025-01-16 · `0.3.0` — 2024-11-28 · `0.2.1` — 2024-11-01 ·
   `0.2.0` — 2024-10-31
 
-[Unreleased]: https://github.com/Yamato-Security/sigma-rust/compare/v0.7.3...HEAD
-[0.7.3]: https://github.com/Yamato-Security/sigma-rust/releases/tag/v0.7.3
+[Unreleased]: https://github.com/Yamato-Security/sigma-rust/compare/v0.7.4...HEAD
+[0.7.4]: https://github.com/Yamato-Security/sigma-rust/releases/tag/v0.7.4
+[0.7.3]: https://github.com/Yamato-Security/sigma-rust/tree/6e90bbb0606cc17d6446e345bf0faaf2066a4f9c
 [0.7.2]: https://github.com/Yamato-Security/sigma-rust/releases/tag/v0.7.2
 [0.7.1]: https://github.com/Yamato-Security/sigma-rust/releases/tag/v0.7.1
 [0.7.0]: https://github.com/Yamato-Security/sigma-rust/releases/tag/v0.7.0
