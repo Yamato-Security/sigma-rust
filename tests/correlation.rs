@@ -33,6 +33,40 @@ fn test_parse_timespan() {
     assert!(CorrelationEngine::parse_timespan("5x").is_err());
     assert!(CorrelationEngine::parse_timespan("abc").is_err());
     assert!(CorrelationEngine::parse_timespan("5").is_err());
+    for invalid in [
+        "0s",
+        "0m",
+        "0h",
+        "0d",
+        "9223372036854775808s",
+        "18446744073709551615d",
+    ] {
+        assert!(
+            CorrelationEngine::parse_timespan(invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn zero_timespan_returns_an_error_before_bucketing() {
+    let a = create_test_rule("A");
+    let mut rule = temporal_rule("temporal", &["A"]);
+    rule.correlation.timespan = "0s".into();
+    let mut engine = CorrelationEngine::new();
+    engine.add_correlation_rule(rule);
+    let events = [client_event(&a, 0)];
+    assert!(engine.process_events(&events).is_err());
+
+    // Registering a base rule alone should not evaluate it for an unrelated batch.
+    engine.add_base_rule("A".into(), a);
+    let b = create_test_rule("B");
+    assert!(
+        engine
+            .process_events(&[client_event(&b, 1)])
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -1035,6 +1069,14 @@ fn at(seconds: i64) -> DateTime<Utc> {
         + ChronoDuration::seconds(seconds)
 }
 
+fn client_event(rule: &Rule, seconds: i64) -> TimestampedEvent<'_> {
+    TimestampedEvent {
+        event: event_from_json(r#"{"c-ip": "198.51.100.10"}"#).unwrap(),
+        timestamp: at(seconds),
+        rule,
+    }
+}
+
 fn matched_counts(engine: &CorrelationEngine, events: &[TimestampedEvent]) -> Vec<u64> {
     let mut counts: Vec<_> = engine
         .process_events(events)
@@ -1094,6 +1136,178 @@ fn test_rules_are_referenced_by_name_id_or_title() {
     }
 }
 
+#[test]
+fn a_display_title_cannot_impersonate_another_rules_name() {
+    // Two failures cannot satisfy "signin, failed_signin", even if the rule named
+    // signin produced no events. Also check the unordered case with both present.
+    let mut engine = CorrelationEngine::new();
+    engine.add_base_rule(
+        "signin".into(),
+        create_named_rule("Successful sign-in", "id-a", "signin"),
+    );
+    engine.add_base_rule(
+        "failed_signin".into(),
+        create_named_rule("signin", "id-b", "failed_signin"),
+    );
+    for kind in ["temporal", "temporal_ordered"] {
+        engine.add_correlation_rule(temporal_rule(kind, &["signin", "failed_signin"]));
+    }
+    let a = &engine.base_rules["signin"];
+    let b = &engine.base_rules["failed_signin"];
+    assert!(matched_counts(&engine, &[client_event(b, 0), client_event(b, 1)]).is_empty());
+    assert_eq!(
+        matched_counts(&engine, &[client_event(a, 0), client_event(b, 1)]),
+        [2, 2]
+    );
+}
+
+#[test]
+fn an_explicit_id_wins_without_hits_and_across_parsed_copies() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    let mut engine = CorrelationEngine::new();
+    engine.add_base_rule("signin".into(), create_named_rule("Sign-in", id, "signin"));
+    engine.add_correlation_rule(temporal_rule("event_count", &[id]));
+
+    let same_title = create_named_rule(id, "id-b", "unrelated");
+    assert!(
+        engine
+            .process_events(&[client_event(&same_title, 0)])
+            .unwrap()
+            .is_empty()
+    );
+
+    let copy = create_named_rule("Sign-in", id, "signin");
+    let events = [client_event(&same_title, 0), client_event(&copy, 1)];
+    assert_eq!(matched_counts(&engine, &events), [1]);
+}
+
+#[test]
+fn overlapping_titles_do_not_inflate_counts_or_steal_aliases() {
+    let success = create_named_rule("Successful sign-in", "id-a", "signin");
+    let failure = create_named_rule("signin", "id-b", "failed_signin");
+    let mut engine = CorrelationEngine::new();
+    for yaml in [
+        "rules: signin\n  condition: {gte: 2}",
+        "rules: [id-a, id-b]\n  aliases: {c-ip: {signin: source}}\n  condition: {gte: 2}",
+    ] {
+        engine.add_correlation_rule(parse_correlation_rule_from_yaml(&format!(
+            "title: Test\ncorrelation:\n  type: event_count\n  timespan: 5m\n  group-by: c-ip\n  {yaml}"
+        )).unwrap());
+    }
+    let mut a = client_event(&success, 0);
+    a.event.insert("c-ip", "192.0.2.1");
+    a.event.insert("source", "198.51.100.10");
+    let b = client_event(&failure, 1);
+    let events = [a, b];
+    let results = engine.process_events(&events).unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].count, 1);
+    assert_eq!(results[0].aggregation_key.group_values, ["192.0.2.1"]);
+    assert_eq!(results[1].count, 2);
+    assert_eq!(results[1].aggregation_key.group_values, ["198.51.100.10"]);
+}
+
+#[test]
+fn a_legacy_title_sequence_can_still_distinguish_both_rules() {
+    let a = create_named_rule("Granted", "id-a", "successful");
+    let b = create_named_rule("Denied", "id-b", "Granted");
+    let mut engine = CorrelationEngine::new();
+    for kind in ["temporal", "temporal_ordered"] {
+        engine.add_correlation_rule(temporal_rule(kind, &["Granted", "Denied"]));
+    }
+    assert!(matched_counts(&engine, &[client_event(&b, 0), client_event(&b, 1)]).is_empty());
+    assert_eq!(
+        matched_counts(&engine, &[client_event(&a, 0), client_event(&b, 1)]),
+        [2, 2]
+    );
+}
+
+#[test]
+fn a_title_collision_does_not_change_unrelated_name_or_id_steps() {
+    let a = create_named_rule("Granted", "id-a", "successful");
+    let b = create_named_rule("Denied", "id-b", "Granted");
+    let c = create_named_rule("Logged off", "id-c", "exit");
+    let unrelated = create_named_rule("exit", "id-d", "other");
+    let mut engine = CorrelationEngine::new();
+    engine.add_base_rule("exit".into(), c);
+    for final_step in ["exit", "id-c"] {
+        engine.add_correlation_rule(temporal_rule(
+            "temporal_ordered",
+            &["Granted", "Denied", final_step],
+        ));
+    }
+    let mut events = [
+        client_event(&a, 0),
+        client_event(&b, 1),
+        client_event(&unrelated, 2),
+    ];
+    assert!(matched_counts(&engine, &events).is_empty());
+    events[2] = client_event(&engine.base_rules["exit"], 2);
+    assert_eq!(matched_counts(&engine, &events), [3, 3]);
+}
+
+#[test]
+fn a_legacy_title_alias_only_applies_to_its_own_step() {
+    let a = create_named_rule("Granted", "id-a", "successful");
+    let b = create_named_rule("Denied", "id-b", "Granted");
+    let mut engine = CorrelationEngine::new();
+    engine.add_correlation_rule(
+        parse_correlation_rule_from_yaml(
+            r#"
+title: Title aliases
+correlation:
+  type: temporal_ordered
+  rules: [Granted, Denied]
+  group-by: c-ip
+  aliases:
+    c-ip:
+      Granted: source
+  timespan: 5m
+"#,
+        )
+        .unwrap(),
+    );
+    let mut events = [client_event(&a, 0), client_event(&b, 1)];
+    events[0].event = event_from_json(r#"{"source":"198.51.100.10"}"#).unwrap();
+    assert_eq!(matched_counts(&engine, &events), [2]);
+}
+
+#[test]
+fn explicit_null_is_missing_but_an_empty_string_is_a_value() {
+    let a = create_test_rule("A");
+    let b = create_test_rule("B");
+    let mut engine = CorrelationEngine::new();
+    engine.add_correlation_rule(temporal_rule("temporal", &["A", "B"]));
+    let mut events = [client_event(&a, 0), client_event(&b, 1)];
+    for event in &mut events {
+        event.event = event_from_json(r#"{"c-ip":null}"#).unwrap();
+    }
+    assert!(engine.process_events(&events).unwrap().is_empty());
+    for event in &mut events {
+        event.event.insert("c-ip", "");
+    }
+    assert_eq!(matched_counts(&engine, &events), [2]);
+}
+
+#[test]
+fn null_values_do_not_contribute_to_value_count() {
+    let a = create_test_rule("A");
+    let mut engine = CorrelationEngine::new();
+    let mut rule = temporal_rule("value_count", &["A"]);
+    rule.correlation.condition = Some(CorrelationCondition {
+        field: Some("user".into()),
+        gte: Some(2),
+        ..Default::default()
+    });
+    engine.add_correlation_rule(rule);
+    let mut events = [client_event(&a, 0), client_event(&a, 1)];
+    events[0].event.insert("user", None);
+    events[1].event.insert("user", "alice");
+    let results = engine.process_events(&events).unwrap();
+    assert_eq!(results[0].count, 1);
+    assert!(!results[0].matched);
+}
+
 /// An event without a group-by field belongs to no group. It used to fail the whole run with
 /// "Field ... not found in event", so one incomplete log line hid every correlation.
 #[test]
@@ -1135,11 +1349,6 @@ fn test_events_without_a_group_by_field_are_left_out() {
 fn test_temporal_ordered_finds_the_order_among_other_events() {
     let a = create_test_rule("A");
     let b = create_test_rule("B");
-    let event = |rule, seconds| TimestampedEvent {
-        event: event_from_json(r#"{"c-ip": "198.51.100.10"}"#).unwrap(),
-        timestamp: at(seconds),
-        rule,
-    };
     let mut engine = CorrelationEngine::new();
     engine.add_correlation_rule(temporal_rule("temporal_ordered", &["A", "B"]));
 
@@ -1150,7 +1359,10 @@ fn test_temporal_ordered_finds_the_order_among_other_events() {
         (vec![(&b, 0), (&a, 1)], false),
         (vec![(&a, 0), (&a, 1)], false),
     ] {
-        let events: Vec<_> = sequence.into_iter().map(|(r, s)| event(r, s)).collect();
+        let events: Vec<_> = sequence
+            .into_iter()
+            .map(|(r, s)| client_event(r, s))
+            .collect();
         let fired = !matched_counts(&engine, &events).is_empty();
         assert_eq!(
             fired,
@@ -1164,9 +1376,50 @@ fn test_temporal_ordered_finds_the_order_among_other_events() {
     let mut engine = CorrelationEngine::new();
     engine.add_correlation_rule(temporal_rule("temporal", &["A", "B"]));
     assert_eq!(
-        matched_counts(&engine, &[event(&b, 0), event(&a, 1)]),
+        matched_counts(&engine, &[client_event(&b, 0), client_event(&a, 1)]),
         vec![2]
     );
+}
+
+#[test]
+fn ordered_results_only_include_members_of_complete_sequences() {
+    let a = create_test_rule("A");
+    let b = create_test_rule("B");
+    let c = create_test_rule("C");
+    let mut engine = CorrelationEngine::new();
+    engine.add_correlation_rule(temporal_rule("temporal_ordered", &["A", "B", "C"]));
+    // The leading B, the C before any valid B, and the trailing A are unrelated.
+    // Both of the consecutive Bs can participate. Keep the second full sequence too.
+    let mut events: Vec<_> = [&b, &a, &c, &b, &b, &c, &a, &b, &c, &a]
+        .into_iter()
+        .enumerate()
+        .map(|(i, rule)| client_event(rule, i as i64))
+        .collect();
+    events.reverse();
+    let results = engine.process_events(&events).unwrap();
+    assert!(results[0].matched);
+    assert_eq!(results[0].count, 3);
+    let times: Vec<_> = results[0].events.iter().map(|e| e.timestamp).collect();
+    assert_eq!(times, [1, 3, 4, 5, 6, 7, 8].map(at));
+}
+
+#[test]
+fn ordered_repeated_steps_need_separate_events() {
+    let a = create_test_rule("A");
+    let b = create_test_rule("B");
+    let mut engine = CorrelationEngine::new();
+    engine.add_correlation_rule(temporal_rule("temporal_ordered", &["A", "B", "A"]));
+    let events = [
+        client_event(&a, 0),
+        client_event(&b, 1),
+        client_event(&a, 2),
+        client_event(&b, 3),
+    ];
+    assert!(matched_counts(&engine, &events[..2]).is_empty());
+    let results = engine.process_events(&events).unwrap();
+    assert!(results[0].matched);
+    assert_eq!(results[0].events.len(), 3);
+    assert_eq!(results[0].events.last().unwrap().timestamp, at(2));
 }
 
 /// Aliases are keyed by the same references as `rules`, so they resolve by name or id too.

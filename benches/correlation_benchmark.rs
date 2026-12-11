@@ -1,17 +1,10 @@
 use chrono::{DateTime, Utc};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use sigma_rust::correlation::*;
-use sigma_rust::{Rule, event_from_json, rule_from_yaml};
+use sigma_rust::{Rule, event_from_json};
 use std::collections::HashMap;
 use std::hint::black_box;
 
-fn create_test_rule(title: &str) -> Rule {
-    let yaml = format!(
-        "title: {}\nlogsource:\n  category: test\n  product: test\ndetection:\n  selection:\n    field: value\n  condition: selection",
-        title
-    );
-    rule_from_yaml(&yaml).unwrap()
-}
 /// Generate test events for benchmarking
 fn generate_test_events<'a>(
     count: usize,
@@ -148,10 +141,10 @@ fn bench_process_events_scale(c: &mut Criterion) {
 
     let users = vec!["admin", "user1", "user2", "user3", "user4", "guest"];
     let engine = create_test_engine();
-    let rule: Rule = create_test_rule("failed_logon");
+    let rule = &engine.base_rules["failed_logon"];
     // Test with different event counts
     for size in [100, 500, 1000, 2000, 5000].iter() {
-        let events = generate_test_events(*size, &users, 60, &rule); // 1 hour
+        let events = generate_test_events(*size, &users, 60, rule); // 1 hour
 
         group.throughput(Throughput::Elements(*size as u64));
         group.bench_with_input(BenchmarkId::new("events", size), &events, |b, events| {
@@ -180,9 +173,9 @@ fn bench_process_events_time_windows(c: &mut Criterion) {
         ("2hours", 120),
         ("1day", 1440),
     ];
-    let rule: Rule = create_test_rule("failed_logon");
+    let rule = &engine.base_rules["failed_logon"];
     for (name, minutes) in time_spreads {
-        let events = generate_test_events(event_count, &users, minutes, &rule);
+        let events = generate_test_events(event_count, &users, minutes, rule);
 
         group.bench_with_input(BenchmarkId::new("timespan", name), &events, |b, events| {
             b.iter(|| {
@@ -207,8 +200,12 @@ fn bench_process_events_user_groups(c: &mut Criterion) {
     for user_count in user_counts {
         let users: Vec<String> = (0..user_count).map(|i| format!("user{}", i)).collect();
         let user_refs: Vec<&str> = users.iter().map(|s| s.as_str()).collect();
-        let rule: Rule = create_test_rule("failed_logon");
-        let events = generate_test_events(event_count, &user_refs, 30, &rule);
+        let events = generate_test_events(
+            event_count,
+            &user_refs,
+            30,
+            &engine.base_rules["failed_logon"],
+        );
 
         group.bench_with_input(
             BenchmarkId::new("users", user_count),
@@ -229,9 +226,6 @@ fn bench_correlation_types(c: &mut Criterion) {
     let mut group = c.benchmark_group("correlation_types");
 
     let users = vec!["admin", "user1", "user2", "user3"];
-    let rule: Rule = create_test_rule("failed_logon");
-    let events = generate_test_events(1000, &users, 30, &rule);
-
     // Test individual correlation types
     let correlation_types = vec![
         ("event_count", CorrelationType::EventCount),
@@ -287,6 +281,7 @@ detection:
 
         engine.add_correlation_rule(rule);
 
+        let events = generate_test_events(1000, &users, 30, &engine.base_rules["failed_logon"]);
         group.bench_with_input(BenchmarkId::new("type", name), &events, |b, events| {
             b.iter(|| {
                 let results = engine.process_events(black_box(events)).unwrap();
@@ -302,9 +297,6 @@ fn bench_multiple_rules(c: &mut Criterion) {
     let mut group = c.benchmark_group("multiple_rules");
 
     let users = vec!["admin", "user1", "user2"];
-    let rule: Rule = create_test_rule("failed_logon");
-    let events = generate_test_events(1000, &users, 30, &rule);
-
     // Test with different numbers of correlation rules
     for rule_count in [1, 3, 5, 10, 20].iter() {
         let mut engine = CorrelationEngine::new();
@@ -349,6 +341,7 @@ detection:
             engine.add_correlation_rule(rule);
         }
 
+        let events = generate_test_events(1000, &users, 30, &engine.base_rules["failed_logon"]);
         group.bench_with_input(
             BenchmarkId::new("rules", rule_count),
             &events,

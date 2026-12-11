@@ -1,3 +1,5 @@
+use crate::basevalue::BaseValue;
+use crate::event::EventValue;
 use crate::{Event, Rule, rule_from_yaml};
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
@@ -5,7 +7,7 @@ use rayon::iter::IntoParallelRefIterator;
 use rayon::iter::ParallelIterator;
 use serde::de::{SeqAccess, Visitor, value::SeqAccessDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -62,7 +64,7 @@ impl CorrelationCondition {
 /// Serialization is `#[serde(transparent)]`, so the spec form is what gets written. Deserialization
 /// accepts that spec form and, for compatibility, the nested `aliases: { aliases: { ... } }` form
 /// that earlier releases both required on input and emitted on output. The inner `aliases` field
-/// is kept so `resolve_field_alias` and any downstream reader keep working unchanged.
+/// is kept for downstream readers.
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(transparent)]
 pub struct FieldAliases {
@@ -242,6 +244,8 @@ pub struct AggregationKey {
 pub struct CorrelationResult<'a> {
     pub rule: &'a SigmaCorrelationRule,
     pub matched: bool,
+    /// For an ordered match, all events participating in at least one complete sequence.
+    /// Other results contain the full group, including diagnostic groups that did not match.
     pub events: Vec<&'a TimestampedEvent<'a>>,
     pub aggregation_key: AggregationKey,
     pub count: u64,
@@ -255,6 +259,155 @@ pub struct CorrelationEngine {
 
 /// Result type for parsing rules from YAML
 pub type ParseRulesResult = Result<(Vec<SigmaCorrelationRule>, Vec<(String, Rule)>)>;
+
+/// Keep the namespaces separate: a rule whose only identifier is its title can share
+/// that spelling with another rule's name or id.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RuleKey<'a> {
+    Id(&'a str),
+    Name(&'a str),
+    Title(&'a str),
+}
+
+impl<'a> RuleKey<'a> {
+    fn of(rule: &'a Rule) -> Self {
+        if let Some(id) = &rule.id {
+            Self::Id(id)
+        } else if let Some(name) = &rule.name {
+            Self::Name(name)
+        } else {
+            Self::Title(&rule.title)
+        }
+    }
+}
+
+// A spelling with two different owners in the same namespace is ambiguous.
+type Owners<'a> = HashMap<&'a str, Option<RuleKey<'a>>>;
+type Bindings<'a> = HashMap<RuleKey<'a>, &'a str>;
+
+#[derive(Default)]
+struct RuleIndex<'a> {
+    ids: HashSet<&'a str>,
+    names: Owners<'a>,
+    titles: Owners<'a>,
+}
+
+impl<'a> RuleIndex<'a> {
+    fn new(rules: impl Iterator<Item = &'a Rule>) -> Self {
+        let mut index = Self::default();
+        // Register the metadata once for each borrowed rule, even across many hits.
+        // Binding itself uses the logical key, so separately parsed copies still match.
+        let mut seen = HashSet::new();
+        for rule in rules {
+            if !seen.insert(std::ptr::from_ref(rule)) {
+                continue;
+            }
+            let key = RuleKey::of(rule);
+            if let Some(id) = &rule.id {
+                index.ids.insert(id);
+            }
+            if let Some(name) = &rule.name {
+                Self::record(&mut index.names, name, key);
+            }
+            Self::record(&mut index.titles, &rule.title, key);
+        }
+        index
+    }
+
+    fn record(owners: &mut Owners<'a>, label: &'a str, key: RuleKey<'a>) {
+        let owner = owners.entry(label).or_insert(Some(key));
+        if *owner != Some(key) {
+            *owner = None;
+        }
+    }
+
+    fn resolve(&self, label: &str) -> Option<RuleKey<'a>> {
+        if let Some(id) = self.ids.get(label) {
+            return Some(RuleKey::Id(id));
+        }
+        self.names
+            .get(label)
+            .or_else(|| self.titles.get(label))
+            .copied()
+            .flatten()
+    }
+
+    /// Each rule can fill only one distinct reference. Bind IDs and names first,
+    /// then handle legacy references that can only be titles.
+    fn bind(&self, references: &'a [String]) -> Bindings<'a> {
+        let mut bound = HashMap::new();
+        let mut titles = Vec::new();
+        for reference in references {
+            let label = reference.as_str();
+            if let Some(id) = self.ids.get(label) {
+                bound.insert(RuleKey::Id(id), label);
+            } else if let Some(owner) = self.names.get(label) {
+                if let Some(key) = owner {
+                    bound.entry(*key).or_insert(label);
+                }
+            } else {
+                titles.push(label);
+            }
+        }
+        // A rule named A with title B would otherwise swallow both steps of a
+        // legacy [A, B] sequence. Move A to its unique title owner in this case
+        // only. Never reinterpret an explicit ID or an unrelated name.
+        while let Some(label) = titles.pop() {
+            let Some(&Some(key)) = self.titles.get(label) else {
+                continue;
+            };
+            if let Some(&previous) = bound.get(&key) {
+                if previous == label
+                    || self.ids.contains(previous)
+                    || !matches!(self.titles.get(previous), Some(Some(other)) if *other != key)
+                {
+                    continue;
+                }
+                titles.push(previous);
+            }
+            bound.insert(key, label);
+        }
+        bound
+    }
+
+    /// An alias may use a different identifier for the same rule. Never take a
+    /// field mapping from a title owned by another rule's name or id.
+    fn field_value(
+        &self,
+        event: &TimestampedEvent,
+        field: &str,
+        section: &CorrelationSection,
+        bindings: &Bindings,
+    ) -> Option<String> {
+        let alias = section.aliases.as_ref().and_then(|a| a.aliases.get(field));
+        let actual = alias.and_then(|fields| {
+            let rule = event.rule;
+            let owner = RuleKey::of(rule);
+            let label = bindings[&owner];
+            fields.get(label).or_else(|| {
+                [
+                    rule.id.as_deref(),
+                    rule.name.as_deref(),
+                    Some(rule.title.as_str()),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(|key| {
+                    let field = fields.get(key)?;
+                    // An alias keyed by another step belongs only to that step.
+                    if section.rules.iter().any(|reference| reference == key) {
+                        return None;
+                    }
+                    (self.resolve(key) == Some(owner)).then_some(field)
+                })
+            })
+        });
+        match event.event.get(actual.map_or(field, String::as_str))? {
+            EventValue::Value(BaseValue::Null) => None,
+            value => Some(value.value_to_string()),
+        }
+    }
+}
 
 impl Default for CorrelationEngine {
     fn default() -> Self {
@@ -296,15 +449,24 @@ impl CorrelationEngine {
             .parse()
             .map_err(|_| anyhow!("Invalid timespan value: {}", value_str))?;
 
-        let duration = match unit {
-            "s" => Duration::from_secs(value),
-            "m" => Duration::from_secs(value * 60),
-            "h" => Duration::from_secs(value * 3600),
-            "d" => Duration::from_secs(value * 86400),
+        let multiplier = match unit {
+            "s" => 1,
+            "m" => 60,
+            "h" => 3600,
+            "d" => 86400,
             _ => return Err(anyhow!("Unknown timespan unit: {}", unit)),
         };
-
-        Ok(duration)
+        // Bucket arithmetic uses signed Unix seconds.
+        let seconds = value
+            .checked_mul(multiplier)
+            .filter(|&s| s > 0 && s <= i64::MAX as u64)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Timespan must be between 1 and {} seconds: {timespan}",
+                    i64::MAX
+                )
+            })?;
+        Ok(Duration::from_secs(seconds))
     }
 
     /// Create time buckets based on timespan
@@ -316,295 +478,163 @@ impl CorrelationEngine {
         DateTime::from_timestamp(bucket_timestamp, 0).unwrap_or(timestamp)
     }
 
-    /// The keys that can refer to a base rule in a correlation's `rules` list and `aliases` map:
-    /// the `name` and `id` the specification uses, then the title that earlier releases matched.
-    fn rule_keys(rule: &Rule) -> impl Iterator<Item = &str> {
-        [
-            rule.name.as_deref(),
-            rule.id.as_deref(),
-            Some(rule.title.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-    }
-
-    /// Whether `reference`, an entry of a correlation's `rules` list, refers to `rule`.
-    fn refers_to(reference: &str, rule: &Rule) -> bool {
-        Self::rule_keys(rule).any(|key| key == reference)
-    }
-
-    /// The position of the first entry of `references` that refers to `rule`.
-    fn reference_index(references: &[String], rule: &Rule) -> Option<usize> {
-        references.iter().position(|r| Self::refers_to(r, rule))
-    }
-
-    /// Resolve field aliases for a given field in the context of a rule
-    fn resolve_field_alias(field: &str, aliases: Option<&FieldAliases>, rule: &Rule) -> String {
-        aliases
-            .and_then(|aliases| aliases.aliases.get(field))
-            .and_then(|per_rule| Self::rule_keys(rule).find_map(|key| per_rule.get(key)))
-            .cloned()
-            .unwrap_or_else(|| field.to_string())
-    }
-
-    /// Extract group-by values from an event, or `None` when the event lacks one of the fields.
-    /// Such an event belongs to no group, so it is left out, as Splunk's `stats ... by` leaves out
-    /// events without a value for a `by` field.
-    fn extract_group_values(
-        event: &Event,
-        group_by: &[String],
-        aliases: Option<&FieldAliases>,
-        rule: &Rule,
-    ) -> Option<Vec<String>> {
-        group_by
-            .iter()
-            .map(|field| {
-                let actual_field = Self::resolve_field_alias(field, aliases, rule);
-                event
-                    .get(actual_field.as_str())
-                    .map(|v| v.value_to_string())
-            })
-            .collect()
-    }
-
-    /// Extract distinct values for value_count correlation
-    fn extract_field_values(
-        events: &[&TimestampedEvent],
-        field: &str,
-        aliases: Option<&FieldAliases>,
-    ) -> std::collections::HashSet<String> {
-        let mut values = std::collections::HashSet::new();
-        for event in events {
-            let actual_field = Self::resolve_field_alias(field, aliases, event.rule);
-            if let Some(value) = event.event.get(&actual_field) {
-                values.insert(value.value_to_string());
-            };
+    /// Retain the union of all complete subsequences. For each step, a forward scan
+    /// finds its earliest possible position, and a backward scan finds its latest.
+    /// A matching event in that interval has both a valid prefix and a valid suffix.
+    fn retain_ordered_members(
+        events: &mut Vec<&TimestampedEvent>,
+        references: &[String],
+        bindings: &Bindings,
+    ) -> bool {
+        events.sort_by_key(|event| event.timestamp);
+        if references.len() == 1 {
+            return true;
         }
-
-        values
-    }
-
-    /// Helper method to group events into buckets based on timespan and grouping fields
-    fn group_events_into_buckets<'a>(
-        &self,
-        rule: &SigmaCorrelationRule,
-        events: &[&'a TimestampedEvent],
-    ) -> Result<HashMap<AggregationKey, Vec<&'a TimestampedEvent<'a>>>> {
-        let timespan = Self::parse_timespan(&rule.correlation.timespan)?;
-        let mut buckets: HashMap<AggregationKey, Vec<&TimestampedEvent>> = HashMap::new();
-
-        // Group events into time buckets
-        for event in events {
-            let time_bucket = Self::create_time_bucket(event.timestamp, timespan);
-            let group_values = match &rule.correlation.group_by {
-                Some(group_by) => match Self::extract_group_values(
-                    &event.event,
-                    group_by,
-                    rule.correlation.aliases.as_ref(),
-                    event.rule,
-                ) {
-                    Some(values) => values,
-                    None => continue,
-                },
-                None => vec![],
-            };
-
-            let key = AggregationKey {
-                time_bucket,
-                group_values,
-            };
-
-            buckets.entry(key).or_default().push(*event);
-        }
-
-        Ok(buckets)
-    }
-
-    /// Process event_count correlation
-    fn process_event_count<'a>(
-        &'a self,
-        rule: &'a SigmaCorrelationRule,
-        events: &[&'a TimestampedEvent],
-    ) -> Result<Vec<CorrelationResult<'a>>> {
-        let buckets = self.group_events_into_buckets(rule, events)?;
-        // Check conditions for each bucket
-        let mut results = Vec::new();
-        for (key, bucket_events) in buckets {
-            let count = bucket_events.len() as u64;
-            let matched = rule
-                .correlation
-                .condition
-                .as_ref()
-                .is_none_or(|condition| condition.matches(count));
-
-            results.push(CorrelationResult {
-                rule,
-                matched,
-                events: bucket_events,
-                aggregation_key: key,
-                count,
-            });
-        }
-
-        Ok(results)
-    }
-
-    /// Process value_count correlation
-    fn process_value_count<'a>(
-        &'a self,
-        rule: &'a SigmaCorrelationRule,
-        events: &Vec<&'a TimestampedEvent>,
-    ) -> Result<Vec<CorrelationResult<'a>>> {
-        let condition = rule.correlation.condition.as_ref();
-        let field = condition.and_then(|c| c.field.as_ref()).ok_or_else(|| {
-            anyhow!("value_count correlation requires 'field' parameter in condition")
-        })?;
-
-        let buckets = self.group_events_into_buckets(rule, events)?;
-
-        // Check conditions for each bucket
-        let mut results = Vec::new();
-        for (key, bucket_events) in buckets {
-            let distinct_values = Self::extract_field_values(
-                &bucket_events,
-                field,
-                rule.correlation.aliases.as_ref(),
-            );
-
-            let count = distinct_values.len() as u64;
-            let matched = condition.is_none_or(|condition| condition.matches(count));
-
-            results.push(CorrelationResult {
-                rule,
-                matched,
-                events: bucket_events,
-                aggregation_key: key,
-                count,
-            });
-        }
-
-        Ok(results)
-    }
-
-    /// How many entries of the correlation's `rules` list the events match.
-    fn distinct_references(rule: &SigmaCorrelationRule, events: &[&TimestampedEvent]) -> u64 {
-        events
-            .iter()
-            .filter_map(|event| Self::reference_index(&rule.correlation.rules, event.rule))
-            .collect::<std::collections::HashSet<_>>()
-            .len() as u64
-    }
-
-    /// Process temporal correlation
-    fn process_temporal<'a>(
-        &'a self,
-        rule: &'a SigmaCorrelationRule,
-        events: &Vec<&'a TimestampedEvent>,
-    ) -> Result<Vec<CorrelationResult<'a>>> {
-        let buckets = self.group_events_into_buckets(rule, events)?;
-
-        // Check conditions for each bucket
-        let mut results = Vec::new();
-        for (key, bucket_events) in buckets {
-            let distinct_rule_count = Self::distinct_references(rule, &bucket_events);
-            let expected_rule_count = rule.correlation.rules.len() as u64;
-
-            // Every referenced rule must match at least once in the bucket.
-            let matched = distinct_rule_count >= expected_rule_count;
-            results.push(CorrelationResult {
-                rule,
-                matched,
-                events: bucket_events,
-                aggregation_key: key,
-                count: distinct_rule_count,
-            });
-        }
-
-        Ok(results)
-    }
-
-    /// Process ordered temporal correlation
-    fn process_ordered_temporal<'a>(
-        &self,
-        rule: &'a SigmaCorrelationRule,
-        events: &Vec<&'a TimestampedEvent>,
-    ) -> Result<Vec<CorrelationResult<'a>>> {
-        let buckets = self.group_events_into_buckets(rule, events)?;
-
-        // Check conditions for each bucket
-        let mut results = Vec::new();
-        for (key, mut bucket_events) in buckets {
-            // Sort events by timestamp
-            bucket_events.sort_by_key(|a| a.timestamp);
-
-            // The referenced rules must match in the listed order. Other events may come before,
-            // between and after them, so a sequence that repeats in the bucket still matches.
-            let references = &rule.correlation.rules;
-            let mut next = 0;
-            for event in &bucket_events {
-                if next < references.len() && Self::refers_to(&references[next], event.rule) {
-                    next += 1;
+        let mut bounds = Vec::new();
+        for (i, event) in events.iter().enumerate() {
+            if bindings[&RuleKey::of(event.rule)] == references[bounds.len()] {
+                bounds.push((i, i));
+                if bounds.len() == references.len() {
+                    break;
                 }
             }
+        }
+        if bounds.len() != references.len() {
+            return false;
+        }
 
-            let distinct_rule_count = Self::distinct_references(rule, &bucket_events);
-            let matched = next == references.len();
+        let mut remaining = references.len();
+        for (i, event) in events.iter().enumerate().rev() {
+            if bindings[&RuleKey::of(event.rule)] == references[remaining - 1] {
+                remaining -= 1;
+                bounds[remaining].1 = i;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+
+        let mut index = 0;
+        events.retain(|event| {
+            let label = bindings[&RuleKey::of(event.rule)];
+            let keep = references
+                .iter()
+                .zip(&bounds)
+                .any(|(step, &(first, last))| first <= index && index <= last && step == label);
+            index += 1;
+            keep
+        });
+        true
+    }
+
+    fn evaluate<'a>(
+        rule: &'a SigmaCorrelationRule,
+        events: &'a [TimestampedEvent<'a>],
+        index: &RuleIndex<'a>,
+    ) -> Result<Vec<CorrelationResult<'a>>> {
+        let section = &rule.correlation;
+        let bindings = index.bind(&section.rules);
+        if bindings.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut hits = Self::rule_runs(events)
+            .filter(|run| bindings.contains_key(&RuleKey::of(run[0].rule)))
+            .flatten()
+            .peekable();
+        if hits.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        let timespan = Self::parse_timespan(&section.timespan)?;
+        let mut buckets = HashMap::<AggregationKey, Vec<&TimestampedEvent>>::new();
+        let group_by = section.group_by.as_deref().unwrap_or_default();
+        for event in hits {
+            let Some(group_values) = group_by
+                .iter()
+                .map(|field| index.field_value(event, field, section, &bindings))
+                .collect::<Option<Vec<_>>>()
+            else {
+                // A missing or null group key provides no evidence of a shared identity.
+                continue;
+            };
+            let key = AggregationKey {
+                time_bucket: Self::create_time_bucket(event.timestamp, timespan),
+                group_values,
+            };
+            buckets.entry(key).or_default().push(event);
+        }
+
+        let mut results = Vec::with_capacity(buckets.len());
+        for (aggregation_key, mut events) in buckets {
+            let condition = section.condition.as_ref();
+            let (matched, count) = match section.correlation_type {
+                CorrelationType::EventCount => {
+                    let count = events.len() as u64;
+                    (condition.is_none_or(|c| c.matches(count)), count)
+                }
+                CorrelationType::ValueCount => {
+                    let field = condition.and_then(|c| c.field.as_ref()).ok_or_else(|| {
+                        anyhow!("value_count correlation requires 'field' parameter in condition")
+                    })?;
+                    let count = events
+                        .iter()
+                        .filter_map(|event| index.field_value(event, field, section, &bindings))
+                        .collect::<HashSet<_>>()
+                        .len() as u64;
+                    (condition.is_none_or(|c| c.matches(count)), count)
+                }
+                CorrelationType::Temporal | CorrelationType::TemporalOrdered => {
+                    // Bound the set by the number of rules, even for a very busy bucket.
+                    let mut seen = HashSet::new();
+                    for event in &events {
+                        seen.insert(RuleKey::of(event.rule));
+                        if seen.len() == bindings.len() {
+                            break;
+                        }
+                    }
+                    let count = seen.len();
+                    let matched = if section.correlation_type == CorrelationType::TemporalOrdered {
+                        Self::retain_ordered_members(&mut events, &section.rules, &bindings)
+                    } else {
+                        count == section.rules.len()
+                    };
+                    (matched, count as u64)
+                }
+            };
             results.push(CorrelationResult {
                 rule,
                 matched,
-                events: bucket_events,
-                aggregation_key: key,
-                count: distinct_rule_count,
+                events,
+                aggregation_key,
+                count,
             });
         }
-
         Ok(results)
     }
 
-    /// Process events against correlation rules
+    // A run of hits borrowing the same rule needs only one index lookup.
+    fn rule_runs<'a>(
+        events: &'a [TimestampedEvent<'a>],
+    ) -> impl Iterator<Item = &'a [TimestampedEvent<'a>]> {
+        events.chunk_by(|a, b| std::ptr::eq(a.rule, b.rule))
+    }
+
+    /// Process events against correlation rules. Register all base rules first to
+    /// disambiguate references even when one of those rules has no hits in this batch.
     pub fn process_events<'a>(
         &'a self,
         events: &'a [TimestampedEvent],
     ) -> Result<Vec<CorrelationResult<'a>>> {
-        // Parallelize the processing of each rule
-        let all_results: Result<Vec<Vec<CorrelationResult<'a>>>> = self
+        if self.rules.is_empty() || events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let hits = Self::rule_runs(events).map(|run| run[0].rule);
+        let index = RuleIndex::new(self.base_rules.values().chain(hits));
+        let results: Result<Vec<_>> = self
             .rules
             .par_iter()
-            .map(|rule| {
-                // Filter events that match the referenced rules
-                let matching_events: Vec<&TimestampedEvent> = events
-                    .iter()
-                    .filter(|event| {
-                        Self::reference_index(&rule.correlation.rules, event.rule).is_some()
-                    })
-                    .collect();
-
-                if matching_events.is_empty() {
-                    return Ok(Vec::new());
-                }
-
-                let results = match rule.correlation.correlation_type {
-                    CorrelationType::EventCount => {
-                        self.process_event_count(rule, &matching_events)?
-                    }
-                    CorrelationType::ValueCount => {
-                        self.process_value_count(rule, &matching_events)?
-                    }
-                    CorrelationType::Temporal => self.process_temporal(rule, &matching_events)?,
-                    CorrelationType::TemporalOrdered => {
-                        self.process_ordered_temporal(rule, &matching_events)?
-                    }
-                };
-
-                Ok(results)
-            })
+            .map(|rule| Self::evaluate(rule, events, &index))
             .collect();
-
-        // Flatten the results
-        let flattened_results: Vec<CorrelationResult<'a>> =
-            all_results?.into_iter().flatten().collect();
-
-        Ok(flattened_results)
+        Ok(results?.into_iter().flatten().collect())
     }
 }
 
