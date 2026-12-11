@@ -14,18 +14,18 @@ repository = "https://github.com/jopohl/sigma-rust"
 [dependencies]
 base64 = "0.23.1"
 cidr = "0.3.2"
-regex = "1.13.1"
-serde = { version = "1.0.229", features = ["derive"] }
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
 yaml_serde = "0.10.7"
 strum = { version = "0.28.0", features = ["derive"] }
-thiserror = "2.0.20"
-serde_json = { version = "1.0.151", optional = true }
-chrono = "0.4.45"
-anyhow = "1.0.104"
+thiserror = "2.0.21"
+serde_json = { version = "1.0.157", optional = true }
+chrono = "0.4.46"
+anyhow = "1.0.105"
 rayon = "1.12.0"
 
 [dev-dependencies]
-walkdir = "2.5.0"
+walkdir = "3.1.0"
 criterion = { version = "0.8.2", features = ["html_reports"] }
 
 [[bench]]

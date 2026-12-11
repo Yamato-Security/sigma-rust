@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.7.3] - 2026-12-12
 
+### Changed
+
+- Bumped dependencies to their latest releases: `regex` 1.13.1 → 1.13.2,
+  `serde` 1.0.229 → 1.0.230, `serde_json` 1.0.151 → 1.0.157,
+  `thiserror` 2.0.20 → 2.0.21, `chrono` 0.4.45 → 0.4.46,
+  `anyhow` 1.0.104 → 1.0.105, and the dev-dependency `walkdir` 2.5.0 → 3.1.0.
+
 ### Added
 
 - **Regular expression sub-modifiers `i`, `m`, and `s`.** Use `field|re|i` for
