@@ -45,6 +45,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remaining references are still tried (OR), `|all` still fails as before, and
   `|neq` inverts a stable result.
 
+- **Correlation rules referred to base rules only by title.** The
+  [correlation specification](https://github.com/SigmaHQ/sigma-specification/blob/main/specification/sigma-correlation-rules-specification.md)
+  lists base rules in `rules` (and keys `aliases`) by their `name` or `id`, so
+  a conformant correlation never fired. Entries now match a base rule's `name`,
+  `id` or title, so existing title references keep working.
+
+- **One event without a `group-by` field failed the whole correlation run.**
+  `process_events` returned `Field '...' not found in event` for every rule,
+  hiding all results. Such an event belongs to no group and is now left out,
+  as Splunk's `stats ... by` leaves out events without a value for a `by`
+  field.
+
+- **`temporal_ordered` rejected repeated sequences.** A bucket failed whenever
+  a referenced rule matched again after a later one, so `A, B, A` never fired.
+  The rules now only have to match in the listed order somewhere in the
+  bucket, with other events before, between and after them.
+
 ## [0.7.2] - 2026-09-18
 
 ### Changed

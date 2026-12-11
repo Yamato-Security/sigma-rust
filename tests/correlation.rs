@@ -1009,3 +1009,193 @@ fn test_ordered_temporal_correlation() {
         assert_eq!(group_value, "alice");
     }
 }
+
+fn create_named_rule(title: &str, id: &str, name: &str) -> Rule {
+    let yaml = format!(
+        "title: {title}\nid: {id}\nname: {name}\nlogsource:\n  category: test\ndetection:\n  selection:\n    field: value\n  condition: selection"
+    );
+    rule_from_yaml(&yaml).unwrap()
+}
+
+fn temporal_rule(kind: &str, rules: &[&str]) -> SigmaCorrelationRule {
+    let rules = rules
+        .iter()
+        .map(|r| format!("    - {r}\n"))
+        .collect::<String>();
+    parse_correlation_rule_from_yaml(&format!(
+        "title: Staging then range\ncorrelation:\n  type: {kind}\n  rules:\n{rules}  group-by:\n    - c-ip\n  timespan: 5m\n"
+    ))
+    .unwrap()
+}
+
+fn at(seconds: i64) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-12-10T16:20:00Z")
+        .unwrap()
+        .with_timezone(&Utc)
+        + ChronoDuration::seconds(seconds)
+}
+
+fn matched_counts(engine: &CorrelationEngine, events: &[TimestampedEvent]) -> Vec<u64> {
+    let mut counts: Vec<_> = engine
+        .process_events(events)
+        .unwrap()
+        .iter()
+        .filter(|r| r.matched)
+        .map(|r| r.count)
+        .collect();
+    counts.sort();
+    counts
+}
+
+/// The specification refers to base rules by `name` or `id`. Earlier releases matched only the
+/// title, so a spec-conformant correlation never fired. Titles still work.
+#[test]
+fn test_rules_are_referenced_by_name_id_or_title() {
+    let staging = create_named_rule(
+        "Short-name staging",
+        "4c9a1f70-2e83-4b16-9d5a-7f0c3a8e1b62",
+        "short_name_staging",
+    );
+    let range = create_named_rule(
+        "Partial content",
+        "400eee67-cd0f-490c-bcc3-7fd1aadd0cad",
+        "partial_content",
+    );
+    let events = vec![
+        TimestampedEvent {
+            event: event_from_json(r#"{"c-ip": "198.51.100.10"}"#).unwrap(),
+            timestamp: at(0),
+            rule: &staging,
+        },
+        TimestampedEvent {
+            event: event_from_json(r#"{"c-ip": "198.51.100.10"}"#).unwrap(),
+            timestamp: at(2),
+            rule: &range,
+        },
+    ];
+    for references in [
+        ["short_name_staging", "partial_content"],
+        [
+            "4c9a1f70-2e83-4b16-9d5a-7f0c3a8e1b62",
+            "400eee67-cd0f-490c-bcc3-7fd1aadd0cad",
+        ],
+        ["Short-name staging", "Partial content"],
+        ["short_name_staging", "Partial content"],
+    ] {
+        for kind in ["temporal", "temporal_ordered"] {
+            let mut engine = CorrelationEngine::new();
+            engine.add_correlation_rule(temporal_rule(kind, &references));
+            assert_eq!(
+                matched_counts(&engine, &events),
+                vec![2],
+                "{kind} referencing {references:?}"
+            );
+        }
+    }
+}
+
+/// An event without a group-by field belongs to no group. It used to fail the whole run with
+/// "Field ... not found in event", so one incomplete log line hid every correlation.
+#[test]
+fn test_events_without_a_group_by_field_are_left_out() {
+    let staging = create_test_rule("Short-name staging");
+    let range = create_test_rule("Partial content");
+    let mut engine = CorrelationEngine::new();
+    engine.add_correlation_rule(temporal_rule(
+        "temporal",
+        &["Short-name staging", "Partial content"],
+    ));
+    let events = vec![
+        TimestampedEvent {
+            event: event_from_json(r#"{"cs-uri-stem": "/WEB~1.CON"}"#).unwrap(),
+            timestamp: at(0),
+            rule: &staging,
+        },
+        TimestampedEvent {
+            event: event_from_json(r#"{"c-ip": "198.51.100.10"}"#).unwrap(),
+            timestamp: at(1),
+            rule: &staging,
+        },
+        TimestampedEvent {
+            event: event_from_json(r#"{"c-ip": "198.51.100.10"}"#).unwrap(),
+            timestamp: at(2),
+            rule: &range,
+        },
+    ];
+    assert_eq!(matched_counts(&engine, &events), vec![2]);
+
+    // With no event left in a group, nothing fires and nothing fails.
+    assert!(matched_counts(&engine, &events[..1]).is_empty());
+}
+
+/// `temporal_ordered` needs the referenced rules in the listed order. Earlier releases also
+/// rejected a bucket whenever a rule matched again after a later one, so a repeated attempt
+/// (A, B, A) never fired.
+#[test]
+fn test_temporal_ordered_finds_the_order_among_other_events() {
+    let a = create_test_rule("A");
+    let b = create_test_rule("B");
+    let event = |rule, seconds| TimestampedEvent {
+        event: event_from_json(r#"{"c-ip": "198.51.100.10"}"#).unwrap(),
+        timestamp: at(seconds),
+        rule,
+    };
+    let mut engine = CorrelationEngine::new();
+    engine.add_correlation_rule(temporal_rule("temporal_ordered", &["A", "B"]));
+
+    for (sequence, fires) in [
+        (vec![(&a, 0), (&b, 1)], true),
+        (vec![(&a, 0), (&b, 1), (&a, 2)], true),
+        (vec![(&b, 0), (&a, 1), (&a, 2), (&b, 3)], true),
+        (vec![(&b, 0), (&a, 1)], false),
+        (vec![(&a, 0), (&a, 1)], false),
+    ] {
+        let events: Vec<_> = sequence.into_iter().map(|(r, s)| event(r, s)).collect();
+        let fired = !matched_counts(&engine, &events).is_empty();
+        assert_eq!(
+            fired,
+            fires,
+            "{:?}",
+            events.iter().map(|e| &e.rule.title).collect::<Vec<_>>()
+        );
+    }
+
+    // The unordered type still ignores the order.
+    let mut engine = CorrelationEngine::new();
+    engine.add_correlation_rule(temporal_rule("temporal", &["A", "B"]));
+    assert_eq!(
+        matched_counts(&engine, &[event(&b, 0), event(&a, 1)]),
+        vec![2]
+    );
+}
+
+/// Aliases are keyed by the same references as `rules`, so they resolve by name or id too.
+#[test]
+fn test_aliases_resolve_by_rule_id() {
+    let logon = create_named_rule("Logon", "11111111-1111-4111-8111-111111111111", "logon");
+    let yaml = r#"
+title: Aliased by id
+correlation:
+  type: event_count
+  rules:
+    - 11111111-1111-4111-8111-111111111111
+  group-by:
+    - user
+  timespan: 5m
+  condition:
+    gte: 2
+  aliases:
+    user:
+      11111111-1111-4111-8111-111111111111: TargetUserName
+"#;
+    let mut engine = CorrelationEngine::new();
+    engine.add_correlation_rule(parse_correlation_rule_from_yaml(yaml).unwrap());
+    let events: Vec<_> = (0..2)
+        .map(|s| TimestampedEvent {
+            event: event_from_json(r#"{"TargetUserName": "alice"}"#).unwrap(),
+            timestamp: at(s),
+            rule: &logon,
+        })
+        .collect();
+    assert_eq!(matched_counts(&engine, &events), vec![2]);
+}

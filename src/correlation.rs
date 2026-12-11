@@ -316,31 +316,52 @@ impl CorrelationEngine {
         DateTime::from_timestamp(bucket_timestamp, 0).unwrap_or(timestamp)
     }
 
-    /// Resolve field aliases for a given field in the context of a rule
-    fn resolve_field_alias(field: &str, aliases: Option<&FieldAliases>, rule_name: &str) -> String {
-        if let Some(aliases) = aliases {
-            if let Some(rule_aliases) = aliases.aliases.get(field) {
-                let f = field.to_string();
-                return rule_aliases.get(rule_name).unwrap_or(&f).to_string();
-            }
-        }
-        field.to_string()
+    /// The keys that can refer to a base rule in a correlation's `rules` list and `aliases` map:
+    /// the `name` and `id` the specification uses, then the title that earlier releases matched.
+    fn rule_keys(rule: &Rule) -> impl Iterator<Item = &str> {
+        [
+            rule.name.as_deref(),
+            rule.id.as_deref(),
+            Some(rule.title.as_str()),
+        ]
+        .into_iter()
+        .flatten()
     }
 
-    /// Extract group-by values from an event
+    /// Whether `reference`, an entry of a correlation's `rules` list, refers to `rule`.
+    fn refers_to(reference: &str, rule: &Rule) -> bool {
+        Self::rule_keys(rule).any(|key| key == reference)
+    }
+
+    /// The position of the first entry of `references` that refers to `rule`.
+    fn reference_index(references: &[String], rule: &Rule) -> Option<usize> {
+        references.iter().position(|r| Self::refers_to(r, rule))
+    }
+
+    /// Resolve field aliases for a given field in the context of a rule
+    fn resolve_field_alias(field: &str, aliases: Option<&FieldAliases>, rule: &Rule) -> String {
+        aliases
+            .and_then(|aliases| aliases.aliases.get(field))
+            .and_then(|per_rule| Self::rule_keys(rule).find_map(|key| per_rule.get(key)))
+            .cloned()
+            .unwrap_or_else(|| field.to_string())
+    }
+
+    /// Extract group-by values from an event, or `None` when the event lacks one of the fields.
+    /// Such an event belongs to no group, so it is left out, as Splunk's `stats ... by` leaves out
+    /// events without a value for a `by` field.
     fn extract_group_values(
         event: &Event,
         group_by: &[String],
         aliases: Option<&FieldAliases>,
-        rule_name: &str,
-    ) -> Result<Vec<String>> {
+        rule: &Rule,
+    ) -> Option<Vec<String>> {
         group_by
             .iter()
             .map(|field| {
-                let actual_field = Self::resolve_field_alias(field, aliases, rule_name);
+                let actual_field = Self::resolve_field_alias(field, aliases, rule);
                 event
                     .get(actual_field.as_str())
-                    .ok_or_else(|| anyhow!("Field '{}' not found in event", actual_field))
                     .map(|v| v.value_to_string())
             })
             .collect()
@@ -354,8 +375,7 @@ impl CorrelationEngine {
     ) -> std::collections::HashSet<String> {
         let mut values = std::collections::HashSet::new();
         for event in events {
-            let rule_name = &event.rule.title;
-            let actual_field = Self::resolve_field_alias(field, aliases, rule_name);
+            let actual_field = Self::resolve_field_alias(field, aliases, event.rule);
             if let Some(value) = event.event.get(&actual_field) {
                 values.insert(value.value_to_string());
             };
@@ -376,20 +396,22 @@ impl CorrelationEngine {
         // Group events into time buckets
         for event in events {
             let time_bucket = Self::create_time_bucket(event.timestamp, timespan);
-            let group_values = if let Some(group_by) = &rule.correlation.group_by {
-                Self::extract_group_values(
+            let group_values = match &rule.correlation.group_by {
+                Some(group_by) => match Self::extract_group_values(
                     &event.event,
                     group_by,
                     rule.correlation.aliases.as_ref(),
-                    &event.rule.title,
-                )
-            } else {
-                Ok(vec![])
+                    event.rule,
+                ) {
+                    Some(values) => values,
+                    None => continue,
+                },
+                None => vec![],
             };
 
             let key = AggregationKey {
                 time_bucket,
-                group_values: group_values?,
+                group_values,
             };
 
             buckets.entry(key).or_default().push(*event);
@@ -464,6 +486,15 @@ impl CorrelationEngine {
         Ok(results)
     }
 
+    /// How many entries of the correlation's `rules` list the events match.
+    fn distinct_references(rule: &SigmaCorrelationRule, events: &[&TimestampedEvent]) -> u64 {
+        events
+            .iter()
+            .filter_map(|event| Self::reference_index(&rule.correlation.rules, event.rule))
+            .collect::<std::collections::HashSet<_>>()
+            .len() as u64
+    }
+
     /// Process temporal correlation
     fn process_temporal<'a>(
         &'a self,
@@ -475,16 +506,10 @@ impl CorrelationEngine {
         // Check conditions for each bucket
         let mut results = Vec::new();
         for (key, bucket_events) in buckets {
-            // Count distinct rule types in the bucket
-            let mut rule_types = std::collections::HashSet::new();
-            for event in &bucket_events {
-                rule_types.insert(&event.rule.title);
-            }
-
-            let distinct_rule_count = rule_types.len() as u64;
+            let distinct_rule_count = Self::distinct_references(rule, &bucket_events);
             let expected_rule_count = rule.correlation.rules.len() as u64;
 
-            // For temporal correlation, we need at least as many distinct rules as specified
+            // Every referenced rule must match at least once in the bucket.
             let matched = distinct_rule_count >= expected_rule_count;
             results.push(CorrelationResult {
                 rule,
@@ -512,35 +537,18 @@ impl CorrelationEngine {
             // Sort events by timestamp
             bucket_events.sort_by_key(|a| a.timestamp);
 
-            // Check if events appear in the specified order
-            let mut rule_order_matched = true;
-            let mut last_rule_index = 0;
-
+            // The referenced rules must match in the listed order. Other events may come before,
+            // between and after them, so a sequence that repeats in the bucket still matches.
+            let references = &rule.correlation.rules;
+            let mut next = 0;
             for event in &bucket_events {
-                if let Some(rule_index) = rule
-                    .correlation
-                    .rules
-                    .iter()
-                    .position(|r| r == &event.rule.title)
-                {
-                    if rule_index < last_rule_index {
-                        rule_order_matched = false;
-                        break;
-                    }
-                    last_rule_index = rule_index;
+                if next < references.len() && Self::refers_to(&references[next], event.rule) {
+                    next += 1;
                 }
             }
 
-            // Count distinct rule types
-            let mut rule_types = std::collections::HashSet::new();
-            for event in &bucket_events {
-                rule_types.insert(&event.rule.title);
-            }
-
-            let distinct_rule_count = rule_types.len() as u64;
-            let expected_rule_count = rule.correlation.rules.len() as u64;
-
-            let matched = rule_order_matched && distinct_rule_count >= expected_rule_count;
+            let distinct_rule_count = Self::distinct_references(rule, &bucket_events);
+            let matched = next == references.len();
             results.push(CorrelationResult {
                 rule,
                 matched,
@@ -566,7 +574,9 @@ impl CorrelationEngine {
                 // Filter events that match the referenced rules
                 let matching_events: Vec<&TimestampedEvent> = events
                     .iter()
-                    .filter(|event| rule.correlation.rules.contains(&event.rule.title))
+                    .filter(|event| {
+                        Self::reference_index(&rule.correlation.rules, event.rule).is_some()
+                    })
                     .collect();
 
                 if matching_events.is_empty() {

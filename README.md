@@ -174,7 +174,11 @@ Beyond single rules, this fork evaluates
 over a stream of timestamped events. Parse a document of base rules and
 correlation rules with `parse_rules_from_yaml`, feed `TimestampedEvent`s to a
 `CorrelationEngine`, and it emits a result whenever a correlation
-(`event_count`, `value_count`, `temporal`, or `temporal_ordered`) fires. See
+(`event_count`, `value_count`, `temporal`, or `temporal_ordered`) fires.
+Correlations refer to base rules by `name`, `id` or title, and group events in
+fixed time buckets of the rule's `timespan`, as pySigma's Splunk backend does
+with `bin _time`. An event without one of the `group-by` fields is left out.
+See
 [`examples/detect_correlation.rs`](examples/detect_correlation.rs) for a
 complete, runnable example.
 
