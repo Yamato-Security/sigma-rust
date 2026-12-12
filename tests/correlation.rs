@@ -1172,6 +1172,30 @@ fn moving_counts_evict_values_only_after_their_last_occurrence() {
 }
 
 #[test]
+fn missing_values_do_not_shift_expiry_and_equal_rendered_values_count_once() {
+    let a = create_test_rule("A");
+    let engine = window_engine("value_count");
+    let mut events = [0, 150, 250, 300, 550].map(|t| client_event(&a, t));
+    events[0].event.insert("path", 42);
+    // The event at 150 has no counted field. The second 42 keeps the value active.
+    events[2].event.insert("path", "42");
+    events[3].event.insert("path", "another");
+    events[4].event.insert("path", None::<i32>);
+    let results = engine.process_events(&events).unwrap();
+    let hits: Vec<_> = results.iter().filter(|r| r.matched).collect();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].count, 2);
+    assert_eq!(
+        hits[0]
+            .events
+            .iter()
+            .map(|e| e.timestamp)
+            .collect::<Vec<_>>(),
+        [at(150), at(250), at(300)]
+    );
+}
+
+#[test]
 fn overlapping_windows_keep_all_evidence_without_chaining_time_spans() {
     let a = create_test_rule("A");
     let b = create_test_rule("B");

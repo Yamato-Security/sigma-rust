@@ -9,6 +9,7 @@ use rayon::iter::IntoParallelRefIterator;
 use rayon::iter::ParallelIterator;
 use serde::de::{SeqAccess, Visitor, value::SeqAccessDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
@@ -376,13 +377,13 @@ impl<'a> RuleIndex<'a> {
 
     /// An alias may use a different identifier for the same rule. Never take a
     /// field mapping from a title owned by another rule's name or id.
-    fn field_value(
+    fn field_value<'e>(
         &self,
-        event: &TimestampedEvent,
+        event: &'e TimestampedEvent,
         field: &str,
         section: &CorrelationSection,
         bindings: &Bindings,
-    ) -> Option<String> {
+    ) -> Option<Cow<'e, str>> {
         let alias = section.aliases.as_ref().and_then(|a| a.aliases.get(field));
         let actual = alias.and_then(|fields| {
             let rule = event.rule;
@@ -408,7 +409,10 @@ impl<'a> RuleIndex<'a> {
         });
         match event.event.get(actual.map_or(field, String::as_str))? {
             EventValue::Value(BaseValue::Null) => None,
-            value => Some(value.value_to_string()),
+            // Borrow string fields while grouping and counting. A long run
+            // can include many copies of the same client, URI or username.
+            EventValue::Value(BaseValue::String(text)) => Some(Cow::Borrowed(text)),
+            value => Some(Cow::Owned(value.value_to_string())),
         }
     }
 }
@@ -539,7 +543,7 @@ impl CorrelationEngine {
             return Ok(Vec::new());
         }
         let timespan = Self::parse_timespan(&section.timespan)?;
-        let mut groups = HashMap::<Vec<String>, Vec<&TimestampedEvent>>::new();
+        let mut groups = HashMap::<Vec<Cow<'_, str>>, Vec<&TimestampedEvent>>::new();
         let group_by = section.group_by.as_deref().unwrap_or_default();
         for event in hits {
             let Some(group_values) = group_by
@@ -562,7 +566,7 @@ impl CorrelationEngine {
                     let mut events = run[window.range].to_vec();
                     let aggregation_key = AggregationKey {
                         time_bucket: events[0].timestamp,
-                        group_values: group_values.clone(),
+                        group_values: group_values.iter().map(ToString::to_string).collect(),
                     };
                     let matched = window.matched
                         && (section.correlation_type != CorrelationType::TemporalOrdered

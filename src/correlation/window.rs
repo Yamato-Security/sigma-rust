@@ -2,7 +2,12 @@
 use super::{Bindings, CorrelationSection, CorrelationType, RuleIndex, RuleKey, TimestampedEvent};
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
-use std::{collections::HashMap, hash::Hash, ops::Range, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    hash::Hash,
+    ops::Range,
+    time::Duration,
+};
 
 type Hit<'a> = &'a TimestampedEvent<'a>;
 
@@ -51,32 +56,36 @@ pub(super) fn select(
             let field = condition.and_then(|c| c.field.as_ref()).ok_or_else(|| {
                 anyhow!("value_count correlation requires 'field' parameter in condition")
             })?;
-            let values: Vec<_> = events
+            let values = events
                 .iter()
-                .map(|e| index.field_value(e, field, section, bindings))
-                .collect();
-            Ok(counted(events, span, distinct(&values), matches))
+                .map(|e| index.field_value(e, field, section, bindings));
+            Ok(counted(events, span, distinct(values), matches))
         }
         CorrelationType::Temporal | CorrelationType::TemporalOrdered => {
             if section.rules.len() == 1 {
                 return Ok(counted(events, span, |_| 1, |_| true));
             }
-            let require_order = section.correlation_type == CorrelationType::TemporalOrdered;
+            if section.correlation_type == CorrelationType::Temporal {
+                let keys = events.iter().map(|e| Some(RuleKey::of(e.rule)));
+                return Ok(counted(events, span, distinct(keys), |n| {
+                    n as usize == section.rules.len()
+                }));
+            }
             let labels: Vec<_> = events
                 .iter()
                 .map(|e| bindings[&RuleKey::of(e.rule)])
                 .collect();
-            if require_order {
-                let windows = ordered(events, span, &labels, &section.rules);
-                if !windows.is_empty() {
-                    return Ok(windows);
-                }
+            let windows = ordered(events, span, &labels, &section.rules);
+            if !windows.is_empty() {
+                return Ok(windows);
             }
-            // Unordered proximity, or diagnostics for a run with no ordered match.
-            let keys: Vec<_> = labels.into_iter().map(Some).collect();
-            Ok(counted(events, span, distinct(&keys), |n| {
-                !require_order && n as usize == section.rules.len()
-            }))
+            // A run without a complete sequence still reports diagnostic counts.
+            Ok(counted(
+                events,
+                span,
+                distinct(labels.into_iter().map(Some)),
+                |_| false,
+            ))
         }
     }
 }
@@ -110,20 +119,27 @@ impl Cover {
 }
 
 /// Every occurrence enters and leaves the active set once. A value expires
-/// only when its last occurrence leaves the window.
-fn distinct<T: Hash + Eq>(values: &[Option<T>]) -> impl FnMut(&Range<usize>) -> u64 {
-    let mut counts = HashMap::<&T, usize>::new();
+/// only when its last occurrence leaves the window. Retain field values
+/// for the active window only, even when a run spans an entire log.
+fn distinct<T: Hash + Eq + Clone>(
+    mut values: impl Iterator<Item = Option<T>>,
+) -> impl FnMut(&Range<usize>) -> u64 {
+    let mut active = VecDeque::<Option<T>>::new();
+    let mut counts = HashMap::<T, usize>::new();
     let mut previous = 0..0;
     move |range| {
-        for key in values[previous.start..range.start].iter().flatten() {
-            let n = counts.get_mut(key).expect("expiring an active value");
+        for key in active.drain(..range.start - previous.start).flatten() {
+            let n = counts.get_mut(&key).expect("expiring an active value");
             *n -= 1;
             if *n == 0 {
-                counts.remove(key);
+                counts.remove(&key);
             }
         }
-        for key in values[previous.end..range.end].iter().flatten() {
-            *counts.entry(key).or_default() += 1;
+        for item in values.by_ref().take(range.end - previous.end) {
+            if let Some(key) = &item {
+                *counts.entry(key.clone()).or_default() += 1;
+            }
+            active.push_back(item);
         }
         previous = range.clone();
         counts.len() as u64
