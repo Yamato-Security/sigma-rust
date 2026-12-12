@@ -1101,6 +1101,61 @@ fn window_engine(kind: &str) -> CorrelationEngine {
     engine
 }
 
+fn counting_engine(kind: &str, condition: CorrelationCondition) -> CorrelationEngine {
+    let mut rule = temporal_rule(kind, &["A"]);
+    rule.correlation.condition = Some(condition);
+    let mut engine = CorrelationEngine::new();
+    engine.add_correlation_rule(rule);
+    engine
+}
+
+/// A trailing window passes through 1, 2, 3, ... hits at the start of every burst. Conditions
+/// are tested only on windows that the next one does not extend, so an upper bound sees the
+/// whole burst instead of its first hits.
+#[test]
+fn upper_bounds_are_tested_on_the_whole_burst() {
+    let a = create_test_rule("A");
+    let burst = |n: i64| (0..n).map(|s| client_event(&a, s)).collect::<Vec<_>>();
+    let condition = |lt, eq, gte, lte| CorrelationCondition {
+        lt,
+        eq,
+        gte,
+        lte,
+        ..Default::default()
+    };
+
+    let lt3 = counting_engine("event_count", condition(Some(3), None, None, None));
+    assert!(matched_counts(&lt3, &burst(5)).is_empty());
+    assert_eq!(matched_counts(&lt3, &burst(1)), [1]);
+    assert_eq!(matched_counts(&lt3, &burst(2)), [2]);
+
+    let eq3 = counting_engine("event_count", condition(None, Some(3), None, None));
+    assert!(matched_counts(&eq3, &burst(4)).is_empty());
+    assert_eq!(matched_counts(&eq3, &burst(3)), [3]);
+
+    let range = counting_engine("event_count", condition(None, None, Some(3), Some(5)));
+    assert!(matched_counts(&range, &burst(10)).is_empty());
+    assert_eq!(matched_counts(&range, &burst(4)), [4]);
+    // One hit a minute keeps five hits in every five-minute window of a long run.
+    let steady: Vec<_> = (0..12).map(|m| client_event(&a, m * 60)).collect();
+    assert!(!matched_counts(&range, &steady).is_empty());
+
+    let distinct_lt3 = counting_engine(
+        "value_count",
+        CorrelationCondition {
+            lt: Some(3),
+            field: Some("path".into()),
+            ..Default::default()
+        },
+    );
+    let mut paths = burst(4);
+    for (event, path) in paths.iter_mut().zip(["/a", "/b", "/c", "/d"]) {
+        event.event.insert("path", path);
+    }
+    assert!(matched_counts(&distinct_lt3, &paths).is_empty());
+    assert_eq!(matched_counts(&distinct_lt3, &paths[..2]), [2]);
+}
+
 #[test]
 fn sliding_windows_cross_clock_boundaries_for_all_correlations() {
     let a = create_test_rule("A");

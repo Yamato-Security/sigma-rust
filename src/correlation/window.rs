@@ -155,8 +155,16 @@ fn counted(
     let mut out = Vec::new();
     let mut cover = Cover::default();
     let mut found = false;
-    for range in ranges(events, span) {
+    let mut ranges = ranges(events, span).peekable();
+    while let Some(range) = ranges.next() {
         let count = count(&range);
+        // A window that the next one extends with later hits is only the start of a
+        // burst. Testing it would let an upper bound such as `lt` or `eq` match the
+        // first hits of a burst that ends up larger. Lower bounds lose nothing,
+        // because the extended window has at least as many hits.
+        if ranges.peek().is_some_and(|next| next.start == range.start) {
+            continue;
+        }
         let matched = matches(count);
         if matched && !found {
             // Keep diagnostic results only for runs without any matches.

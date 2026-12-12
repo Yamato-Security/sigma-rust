@@ -186,6 +186,8 @@ for each returned window.
 - Events with a missing or null `group-by` field are skipped. `event_count`
   counts the remaining hits and `value_count` counts distinct non-null values.
   Counts include all hits at the same timestamp before testing the threshold.
+  A window that the next one extends with later hits is skipped, so an upper
+  bound such as `lt` or `eq` is tested on the whole burst, not its first hits.
 - `temporal` requires every referenced rule in the group. `temporal_ordered`
   also requires the specified order. Events are sorted by timestamp with input
   order breaking ties. Its matched `events` include every member
