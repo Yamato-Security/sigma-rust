@@ -727,7 +727,7 @@ fn test_event_count_time_window() {
             timestamp: base_time + ChronoDuration::minutes(4),
             rule: &rule,
         },
-        // Event outside 5-minutes window - should be in different bucket
+        // The gap from the previous event is longer than five minutes.
         TimestampedEvent {
             event: event_from_json(r#"{"user": "alice"}"#).unwrap(),
             timestamp: base_time + ChronoDuration::minutes(10),
@@ -736,10 +736,10 @@ fn test_event_count_time_window() {
     ];
 
     let results = engine.process_events(&events).unwrap();
-    assert_eq!(results.len(), 2); // Two time buckets
+    assert_eq!(results.len(), 2);
 
     let matched_results: Vec<_> = results.iter().filter(|r| r.matched).collect();
-    assert_eq!(matched_results.len(), 1); // Only the first bucket should match (3 events)
+    assert_eq!(matched_results.len(), 1); // Only the first three events match.
     assert_eq!(matched_results[0].count, 3);
 }
 
@@ -1087,6 +1087,248 @@ fn matched_counts(engine: &CorrelationEngine, events: &[TimestampedEvent]) -> Ve
         .collect();
     counts.sort();
     counts
+}
+
+fn window_engine(kind: &str) -> CorrelationEngine {
+    let mut rule = temporal_rule(kind, &["A", "B"]);
+    rule.correlation.condition = Some(CorrelationCondition {
+        gte: Some(2),
+        field: (kind == "value_count").then(|| "path".into()),
+        ..Default::default()
+    });
+    let mut engine = CorrelationEngine::new();
+    engine.add_correlation_rule(rule);
+    engine
+}
+
+#[test]
+fn sliding_windows_cross_clock_boundaries_for_all_correlations() {
+    let a = create_test_rule("A");
+    let b = create_test_rule("B");
+    // Rotation delivered B first. The early A must expire by the time B arrives.
+    let mut events = [
+        client_event(&b, 300),
+        client_event(&a, -1),
+        client_event(&a, 299),
+    ];
+    for (event, path) in events.iter_mut().zip(["reply", "old", "request"]) {
+        event.event.insert("path", path);
+    }
+    for kind in ["event_count", "value_count", "temporal", "temporal_ordered"] {
+        let engine = window_engine(kind);
+        let results = engine.process_events(&events).unwrap();
+        let hits: Vec<_> = results.iter().filter(|r| r.matched).collect();
+        assert_eq!(hits.len(), 1, "{kind}");
+        assert_eq!(hits[0].count, 2);
+        assert_eq!(hits[0].aggregation_key.time_bucket, at(299));
+        assert_eq!(
+            hits[0]
+                .events
+                .iter()
+                .map(|e| e.timestamp)
+                .collect::<Vec<_>>(),
+            [at(299), at(300)]
+        );
+    }
+}
+
+#[test]
+fn window_expiry_observes_fractional_time_and_group_identity() {
+    let a = create_test_rule("A");
+    let b = create_test_rule("B");
+    for kind in ["event_count", "value_count", "temporal", "temporal_ordered"] {
+        let engine = window_engine(kind);
+        let mut events = [client_event(&a, 299), client_event(&b, 599)];
+        events[0].event.insert("path", "/a");
+        events[1].event.insert("path", "/b");
+        assert!(matched_counts(&engine, &events).is_empty(), "{kind}");
+        events[0].timestamp += ChronoDuration::nanoseconds(1);
+        assert_eq!(matched_counts(&engine, &events), [2], "{kind}");
+        events[1].event.insert("c-ip", "198.51.100.99");
+        assert!(matched_counts(&engine, &events).is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn moving_counts_evict_values_only_after_their_last_occurrence() {
+    let a = create_test_rule("A");
+    let mut events = Vec::new();
+    for (s, v) in [(0, "x"), (295, "x"), (301, "y"), (599, "y"), (601, "z")] {
+        let mut event = client_event(&a, s);
+        event.event.insert("path", v);
+        events.push(event);
+    }
+    let engine = window_engine("value_count");
+    let results = engine.process_events(&events).unwrap();
+    let hits: Vec<Vec<_>> = results
+        .iter()
+        .filter(|r| r.matched)
+        .map(|r| {
+            assert_eq!(r.count, 2);
+            r.events.iter().map(|e| e.timestamp).collect()
+        })
+        .collect();
+    assert_eq!(hits, [[at(295), at(301)], [at(599), at(601)]]);
+}
+
+#[test]
+fn overlapping_windows_keep_all_evidence_without_chaining_time_spans() {
+    let a = create_test_rule("A");
+    let b = create_test_rule("B");
+    let events = [
+        client_event(&a, 0),
+        client_event(&b, 240),
+        client_event(&a, 480),
+    ];
+    for kind in ["event_count", "temporal"] {
+        let engine = window_engine(kind);
+        let results = engine.process_events(&events).unwrap();
+        let hits: Vec<Vec<_>> = results
+            .iter()
+            .filter(|r| r.matched)
+            .map(|r| r.events.iter().map(|e| e.timestamp).collect())
+            .collect();
+        assert_eq!(hits, [[at(0), at(240)], [at(240), at(480)]], "{kind}");
+    }
+}
+
+#[test]
+fn ordered_sliding_windows_keep_only_complete_sequences() {
+    let a = create_test_rule("A");
+    let b = create_test_rule("B");
+    let c = create_test_rule("C");
+    let mut engine = CorrelationEngine::new();
+    engine.add_correlation_rule(temporal_rule("temporal_ordered", &["A", "B", "C"]));
+    let events = [
+        client_event(&a, 1),
+        client_event(&b, 290),
+        client_event(&a, 299),
+        client_event(&c, 301),
+        client_event(&b, 302),
+        client_event(&c, 307),
+        client_event(&a, 308),
+    ];
+    let results = engine.process_events(&events).unwrap();
+    let kept: Vec<_> = results
+        .iter()
+        .filter(|r| r.matched)
+        .flat_map(|r| &r.events)
+        .map(|e| e.timestamp)
+        .collect();
+    assert_eq!(kept, [at(299), at(302), at(307)]);
+}
+
+#[test]
+fn a_new_prefix_cannot_report_an_old_sequence_again() {
+    let a = create_test_rule("A");
+    let b = create_test_rule("B");
+    let events = [
+        client_event(&a, 0),
+        client_event(&a, 200),
+        client_event(&b, 250),
+        client_event(&a, 301),
+    ];
+    let engine = window_engine("temporal_ordered");
+    let results = engine.process_events(&events).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].matched);
+    assert_eq!(results[0].events.len(), 3);
+}
+
+#[test]
+fn ordered_windows_agree_with_exhaustive_three_step_search() {
+    // Enumerate every six-hit stream over three rules. Check the exact
+    // evidence against a direct search for triples, including repeated steps.
+    let names = ["A", "B", "C"];
+    let rules = names.map(create_test_rule);
+    let times = [0, 80, 298, 300, 379, 598];
+    for target in [[0, 1, 2], [0, 1, 0]] {
+        let mut engine = CorrelationEngine::new();
+        engine.add_correlation_rule(temporal_rule("temporal_ordered", &target.map(|i| names[i])));
+        for mut code in 0..3usize.pow(6) {
+            let labels = times.map(|_| {
+                let index = code % 3;
+                code /= 3;
+                index
+            });
+            let events: Vec<_> = labels
+                .iter()
+                .zip(times)
+                .map(|(&i, t)| client_event(&rules[i], t))
+                .collect();
+            let mut expected = [false; 6];
+            for i in 0..6 {
+                for j in i + 1..6 {
+                    for k in j + 1..6 {
+                        if times[k] - times[i] < 300 && [labels[i], labels[j], labels[k]] == target
+                        {
+                            for hit in [i, j, k] {
+                                expected[hit] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut actual = [false; 6];
+            for result in engine
+                .process_events(&events)
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.matched)
+            {
+                let before = actual;
+                for hit in result.events {
+                    actual[events.iter().position(|e| std::ptr::eq(e, hit)).unwrap()] = true;
+                }
+                assert_ne!(
+                    actual, before,
+                    "redundant match for {target:?} in {labels:?}"
+                );
+            }
+            assert_eq!(actual, expected, "{target:?} in {labels:?}");
+        }
+    }
+}
+
+#[test]
+fn a_busy_group_does_not_materialize_every_overlapping_window() {
+    let rule = create_test_rule("A");
+    let mut event = client_event(&rule, 0);
+    let events: Vec<_> = (0..10_000)
+        .map(|_| {
+            event.timestamp += ChronoDuration::milliseconds(100);
+            event.clone()
+        })
+        .collect();
+    let engine = window_engine("event_count");
+    let results = engine.process_events(&events).unwrap();
+    assert!(results.iter().all(|r| r.matched && r.count <= 3000));
+    let total: usize = results.iter().map(|r| r.events.len()).sum();
+    assert!(total <= 2 * events.len());
+    let covered: std::collections::HashSet<_> = results
+        .iter()
+        .flat_map(|r| r.events.iter().map(|e| e.timestamp))
+        .collect();
+    assert_eq!(covered.len(), events.len());
+}
+
+#[test]
+fn tied_timestamps_are_a_single_count_observation_and_keep_input_order() {
+    let a = create_test_rule("A");
+    let b = create_test_rule("B");
+    let mut counts = CorrelationEngine::new();
+    let mut rule = temporal_rule("event_count", &["A", "B"]);
+    rule.correlation.condition = Some(CorrelationCondition {
+        eq: Some(1),
+        ..Default::default()
+    });
+    counts.add_correlation_rule(rule);
+    let mut events = [client_event(&b, 300), client_event(&a, 300)];
+    assert!(matched_counts(&counts, &events).is_empty());
+    let ordered = window_engine("temporal_ordered");
+    assert!(matched_counts(&ordered, &events).is_empty());
+    events.reverse();
+    assert_eq!(matched_counts(&ordered, &events), [2]);
 }
 
 /// The specification refers to base rules by `name` or `id`. Earlier releases matched only the

@@ -174,18 +174,29 @@ Beyond single rules, this fork evaluates
 over a stream of timestamped events. Parse a document with `parse_rules_from_yaml`,
 register its base and correlation rules with a `CorrelationEngine`, and pass the
 base-rule hits to `process_events` as `TimestampedEvent`s. Check `result.matched`
-for each group.
+for each returned window.
 
 - Use the base rule's `id` or `name` in `rules` and `aliases`. Unique titles also
   work for older rules. Register all base rules with `add_base_rule` so a title
   cannot take the place of a named rule with no hits in this batch.
-- Groups use fixed time buckets of the rule's positive `timespan` (e.g. `5m`).
-  Events with a missing or null `group-by` field are skipped. `event_count`
-  counts the remaining events and `value_count` counts distinct non-null values.
+- Each group uses a sliding window ending at each distinct event timestamp
+  `t`. The interval is `(t - timespan, t]`. For a `5m` rule, events at
+  `12:04:59` and `12:05:00` are one second apart and can match. An event at
+  `12:00:00` has just expired at `12:05:00`.
+- Events with a missing or null `group-by` field are skipped. `event_count`
+  counts the remaining hits and `value_count` counts distinct non-null values.
+  Counts include all hits at the same timestamp before testing the threshold.
 - `temporal` requires every referenced rule in the group. `temporal_ordered`
-  also requires the specified order. Its matched `events` include every member
+  also requires the specified order. Events are sorted by timestamp with input
+  order breaking ties. Its matched `events` include every member
   of a complete sequence. For example, with `[A, B]` and input `B, A, B, A`,
   only the middle two events contribute to the match.
+- The engine returns a compact set of qualifying windows covering all matched
+  evidence. Each count describes its own window. Overlapping windows can share
+  hits, so deduplicate by source record when reporting individual events.
+  `aggregation_key.time_bucket` holds the earliest input timestamp of the selected
+  window before ordered filtering. Gaps of at least one timespan separate runs.
+  A run with no matches yields diagnostic windows with `matched == false`.
 
 See
 [`examples/detect_correlation.rs`](examples/detect_correlation.rs) for a

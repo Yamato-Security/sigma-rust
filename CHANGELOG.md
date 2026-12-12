@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Use a sliding time window for `event_count`, `value_count`, `temporal` and
+  `temporal_ordered`. Hits a second apart can now correlate across a clock
+  boundary. Events expire at exactly one timespan. Counts include simultaneous
+  hits together, and ordered matches preserve input order on ties.
+- Return a compact set of matching windows that preserves all participating
+  evidence. `AggregationKey::time_bucket` now records the earliest input
+  timestamp in the selected window.
+
 ## [0.7.3] - 2026-12-12
 
 ### Changed
