@@ -8,18 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-12
+
 ### Fixed
 
 - Use a sliding time window for `event_count`, `value_count`, `temporal` and
   `temporal_ordered`. Hits a second apart can now correlate across a clock
   boundary. Events expire at exactly one timespan. Counts include simultaneous
-  hits together, and ordered matches preserve input order on ties. A window
-  that the next one extends with later hits is not tested on its own, so an
-  upper bound such as `lt`, `lte` or `eq` sees a whole burst, not its first
-  hits.
+  hits together, and ordered matches preserve input order on ties. (#19)
+- Test upper and exact count limits on the full burst. For example, four
+  rapid hits no longer trigger an `eq: 3` alert on the first three. (#19)
+
+### Changed
+
 - Return a compact set of matching windows that preserves all participating
   evidence. `AggregationKey::time_bucket` now records the earliest input
-  timestamp in the selected window.
+  timestamp in the selected window. (#19)
 
 ## [0.7.3] - 2026-12-12
 
@@ -170,7 +174,8 @@ Releases before `0.7.0` predate this changelog. See the
   `0.4.0` — 2025-01-16 · `0.3.0` — 2024-11-28 · `0.2.1` — 2024-11-01 ·
   `0.2.0` — 2024-10-31
 
-[Unreleased]: https://github.com/Yamato-Security/sigma-rust/compare/v0.7.3...HEAD
+[Unreleased]: https://github.com/Yamato-Security/sigma-rust/compare/v0.7.4...HEAD
+[0.7.4]: https://github.com/Yamato-Security/sigma-rust/releases/tag/v0.7.4
 [0.7.3]: https://github.com/Yamato-Security/sigma-rust/releases/tag/v0.7.3
 [0.7.2]: https://github.com/Yamato-Security/sigma-rust/releases/tag/v0.7.2
 [0.7.1]: https://github.com/Yamato-Security/sigma-rust/releases/tag/v0.7.1
