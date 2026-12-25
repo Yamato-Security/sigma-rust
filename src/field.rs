@@ -11,9 +11,10 @@ use crate::error::ParserError::{IPParsing, InvalidYAML};
 use crate::event::{Event, EventValue};
 use crate::field::ValueTransformer::{Base64, Base64offset, Windash};
 use crate::field::transformation::{encode_base64, encode_base64_offset, windash_variations};
-use crate::wildcard::{WildcardToken, tokenize};
+use crate::wildcard::{LiteralSet, WildcardToken, tokenize};
 use cidr::IpCidr;
 use regex::RegexBuilder;
+use std::borrow::Cow;
 use std::str::FromStr;
 use yaml_serde::Value;
 
@@ -23,6 +24,8 @@ pub struct Field {
     pub name: String,
     pub values: Vec<FieldValue>,
     pub(crate) modifier: Modifier,
+    /// The `contains` values as one literal set, when they allow it.
+    literals: Option<LiteralSet>,
 }
 
 impl FromStr for Field {
@@ -33,6 +36,7 @@ impl FromStr for Field {
             name: s.split("|").next().unwrap_or("").to_string(),
             values: vec![],
             modifier: Modifier::from_str(s)?,
+            literals: None,
         };
 
         Ok(result)
@@ -167,6 +171,21 @@ impl Field {
                     *v = FieldValue::WildcardPattern(tokens);
                 }
             }
+            // The automaton answers "any". With `all`, every pattern must be checked.
+            if !self.modifier.match_all
+                && self.values.len() >= 2
+                && matches!(self.modifier.match_modifier, Some(MatchModifier::Contains))
+            {
+                self.literals = self
+                    .values
+                    .iter()
+                    .map(|v| match v {
+                        FieldValue::WildcardPattern(tokens) => Some(tokens.as_slice()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(|lists| LiteralSet::new(lists, !self.modifier.cased));
+            }
         }
 
         Ok(())
@@ -192,6 +211,22 @@ impl Field {
         if matches!(self.modifier.exists, Some(true)) {
             return true;
         };
+
+        // Tests can change modifiers or append values after the set was built.
+        if let (Some(literals), EventValue::Value(value)) = (&self.literals, event_value) {
+            if !self.modifier.match_all
+                && !self.modifier.fieldref
+                && literals.len == self.values.len()
+            {
+                let text = match value {
+                    BaseValue::String(s) => Cow::Borrowed(s.as_str()),
+                    _ => Cow::Owned(value.value_to_string()),
+                };
+                if let Some(fired) = literals.is_match(&text) {
+                    return fired;
+                }
+            }
+        }
 
         for val in self.values.iter() {
             let fired = if self.modifier.fieldref {
@@ -468,6 +503,59 @@ mod tests {
 
         field.modifier.match_all = true;
         assert!(!field.evaluate(&event));
+    }
+
+    #[test]
+    fn test_contains_all_does_not_build_an_unused_literal_set() {
+        let field = Field::new(
+            "test|contains|all",
+            vec![FieldValue::from("alpha"), FieldValue::from("beta")],
+        )
+        .unwrap();
+        assert!(field.literals.is_none());
+        assert!(!field.evaluate(&Event::from([("test", "alpha")])));
+        assert!(field.evaluate(&Event::from([("test", "Beta and Alpha")])));
+    }
+
+    #[test]
+    fn test_evaluate_contains_list_uses_one_pass_consistently() {
+        let values = || {
+            vec![
+                FieldValue::from("select"),
+                FieldValue::from("union"),
+                FieldValue::from("%27"),
+            ]
+        };
+        let mut field = Field::new("test|contains", values()).unwrap();
+        assert!(field.literals.is_some());
+        for (value, expected) in [
+            ("x UNION y", true),
+            ("a%27b", true),
+            ("nothing here", false),
+            ("ÜBER UNION", true),
+            ("ÜBER", false),
+        ] {
+            assert_eq!(
+                field.evaluate(&Event::from([("test", value)])),
+                expected,
+                "{value}"
+            );
+        }
+        assert!(!field.evaluate(&Event::from([("other", "union")])));
+
+        // `all` needs every value, so the set must not decide.
+        field.modifier.match_all = true;
+        assert!(!field.evaluate(&Event::from([("test", "union")])));
+        assert!(field.evaluate(&Event::from([("test", "select union %27")])));
+
+        let cased = Field::new("test|contains|cased", values()).unwrap();
+        assert!(cased.literals.is_some());
+        assert!(!cased.evaluate(&Event::from([("test", "UNION")])));
+        assert!(cased.evaluate(&Event::from([("test", "xunionx")])));
+
+        let neq = Field::new("test|contains|neq", values()).unwrap();
+        assert!(!neq.evaluate(&Event::from([("test", "UNION")])));
+        assert!(neq.evaluate(&Event::from([("test", "safe")])));
     }
 
     #[test]

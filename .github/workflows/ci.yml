@@ -40,6 +40,13 @@ jobs:
       - name: Check fmt
         run: cargo fmt --all -- --check
 
+      - name: Check the minimum Rust version declared in Cargo.toml
+        run: |
+          msrv=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].rust_version')
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          cargo +"$msrv" check --locked --lib --all-features
+          cargo +"$msrv" check --locked --lib --no-default-features
+
   coverage:
     runs-on: ubuntu-latest
 

@@ -1,6 +1,7 @@
 use crate::basevalue::BaseValue;
 use crate::field::{FieldValue, MatchModifier, Modifier};
-use crate::wildcard::{match_tokenized, tokenize};
+use crate::wildcard::{LiteralSet, WildcardToken, match_tokenized};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::IpAddr;
@@ -80,16 +81,33 @@ impl EventValue {
         }
     }
 
-    pub(crate) fn contains_keyword(&self, s: &str) -> bool {
+    /// Whether this value contains any of the keywords, tokenized once when the rule was parsed.
+    pub(crate) fn contains_any_keyword(
+        &self,
+        keywords: &[Vec<WildcardToken>],
+        literals: Option<&LiteralSet>,
+    ) -> bool {
         match self {
             Self::Value(v) => {
                 // Case-insensitive matching for keywords
                 //https://github.com/SigmaHQ/sigma-specification/blob/main/specification/sigma-rules-specification.md#lists
-                let tokens = tokenize(s, true);
-                match_tokenized(&tokens, v.value_to_string().as_str(), true)
+                let text = match v {
+                    BaseValue::String(s) => Cow::Borrowed(s.as_str()),
+                    _ => Cow::Owned(v.value_to_string()),
+                };
+                if let Some(found) = literals.and_then(|l| l.is_match(&text)) {
+                    return found;
+                }
+                keywords
+                    .iter()
+                    .any(|tokens| match_tokenized(tokens, &text, true))
             }
-            Self::Sequence(seq) => seq.iter().any(|v| v.contains_keyword(s)),
-            Self::Map(m) => m.values().any(|v| v.contains_keyword(s)),
+            Self::Sequence(seq) => seq
+                .iter()
+                .any(|v| v.contains_any_keyword(keywords, literals)),
+            Self::Map(m) => m
+                .values()
+                .any(|v| v.contains_any_keyword(keywords, literals)),
         }
     }
 

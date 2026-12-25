@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Speed up literal comparisons and tokenize keywords once per rule. Exact and
+  prefix comparisons check only the relevant bytes. Eligible lists of ASCII
+  `contains` values or wildcard keywords share a compact matcher that searches
+  once for any match. In a synthetic IIS benchmark, the 51 rules used by
+  Kumade and Juntei matched about nine times faster. (#21)
+
 ## [0.7.4] - 2026-12-12
 
 ### Fixed

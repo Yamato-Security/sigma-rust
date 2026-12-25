@@ -256,7 +256,7 @@ mod tests {
         assert!(rule.tags.is_none());
         assert_eq!(rule.detection.get_selections().len(), 1);
         match rule.detection.get_selections().get("selection").unwrap() {
-            Selection::Keyword(_) => panic!("Wrong selection type"),
+            Selection::Keyword(..) => panic!("Wrong selection type"),
             Selection::Field(field_groups) => {
                 assert_eq!(field_groups.len(), 1);
                 let fields = &field_groups[0].fields;
