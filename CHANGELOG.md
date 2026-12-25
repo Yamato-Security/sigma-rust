@@ -8,13 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-25
+
 ### Changed
 
 - Speed up literal comparisons and tokenize keywords once per rule. Exact and
   prefix comparisons check only the relevant bytes. Eligible lists of ASCII
   `contains` values or wildcard keywords share a compact matcher that searches
   once for any match. In a synthetic IIS benchmark, the 51 rules used by
-  Kumade and Juntei matched about nine times faster. (#21)
+  Kumade and Juntei matched about nine times faster. Match results are
+  unchanged. (#21)
+- Bumped dependencies to their latest releases: `aho-corasick` 1.1.4 → 1.1.5,
+  `thiserror` 2.0.21 → 2.0.24, and the dev-dependency `walkdir` 3.1.0 → 3.1.1.
+  (#22)
 
 ## [0.7.4] - 2026-12-12
 
@@ -182,7 +188,8 @@ Releases before `0.7.0` predate this changelog. See the
   `0.4.0` — 2025-01-16 · `0.3.0` — 2024-11-28 · `0.2.1` — 2024-11-01 ·
   `0.2.0` — 2024-10-31
 
-[Unreleased]: https://github.com/Yamato-Security/sigma-rust/compare/v0.7.4...HEAD
+[Unreleased]: https://github.com/Yamato-Security/sigma-rust/compare/v0.7.5...HEAD
+[0.7.5]: https://github.com/Yamato-Security/sigma-rust/releases/tag/v0.7.5
 [0.7.4]: https://github.com/Yamato-Security/sigma-rust/releases/tag/v0.7.4
 [0.7.3]: https://github.com/Yamato-Security/sigma-rust/releases/tag/v0.7.3
 [0.7.2]: https://github.com/Yamato-Security/sigma-rust/releases/tag/v0.7.2
