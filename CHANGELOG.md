@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once for any match. In a synthetic IIS benchmark, the 51 rules used by
   Kumade and Juntei matched about nine times faster. Match results are
   unchanged. (#21)
+- Bumped dependencies to their latest releases: `aho-corasick` 1.1.4 → 1.1.5,
+  `thiserror` 2.0.21 → 2.0.24, and the dev-dependency `walkdir` 3.1.0 → 3.1.1.
+  (#22)
 
 ## [0.7.4] - 2026-12-12
 
