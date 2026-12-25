@@ -171,7 +171,11 @@ impl Field {
                     *v = FieldValue::WildcardPattern(tokens);
                 }
             }
-            if matches!(self.modifier.match_modifier, Some(MatchModifier::Contains)) {
+            // The automaton answers "any". With `all`, every pattern must be checked.
+            if !self.modifier.match_all
+                && self.values.len() >= 2
+                && matches!(self.modifier.match_modifier, Some(MatchModifier::Contains))
+            {
                 self.literals = self
                     .values
                     .iter()
@@ -208,19 +212,19 @@ impl Field {
             return true;
         };
 
-        // Any of several `contains` values, searched in one pass over the value. Both checks
-        // re-validate the set: a test may still change the values or the modifier afterwards.
-        if let (Some(literals), EventValue::Value(value)) = (&self.literals, event_value)
-            && !self.modifier.match_all
-            && !self.modifier.fieldref
-            && literals.len == self.values.len()
-        {
-            let text = match value {
-                BaseValue::String(s) => Cow::Borrowed(s.as_str()),
-                _ => Cow::Owned(value.value_to_string()),
-            };
-            if let Some(fired) = literals.is_match(&text) {
-                return fired;
+        // Tests can change modifiers or append values after the set was built.
+        if let (Some(literals), EventValue::Value(value)) = (&self.literals, event_value) {
+            if !self.modifier.match_all
+                && !self.modifier.fieldref
+                && literals.len == self.values.len()
+            {
+                let text = match value {
+                    BaseValue::String(s) => Cow::Borrowed(s.as_str()),
+                    _ => Cow::Owned(value.value_to_string()),
+                };
+                if let Some(fired) = literals.is_match(&text) {
+                    return fired;
+                }
             }
         }
 
@@ -499,6 +503,18 @@ mod tests {
 
         field.modifier.match_all = true;
         assert!(!field.evaluate(&event));
+    }
+
+    #[test]
+    fn test_contains_all_does_not_build_an_unused_literal_set() {
+        let field = Field::new(
+            "test|contains|all",
+            vec![FieldValue::from("alpha"), FieldValue::from("beta")],
+        )
+        .unwrap();
+        assert!(field.literals.is_none());
+        assert!(!field.evaluate(&Event::from([("test", "alpha")])));
+        assert!(field.evaluate(&Event::from([("test", "Beta and Alpha")])));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
 
 #[derive(Debug, PartialEq)]
 pub enum WildcardToken {
@@ -174,7 +174,9 @@ impl LiteralSet {
         if literals.len() < 2 {
             return None;
         }
+        // Thousands of rules can be resident at once. Avoid a dense DFA per small list.
         let automaton = AhoCorasick::builder()
+            .kind(Some(AhoCorasickKind::ContiguousNFA))
             .ascii_case_insensitive(lowercase)
             .build(&literals)
             .ok()?;
@@ -194,8 +196,8 @@ impl LiteralSet {
 }
 
 /// Matches the token shapes that plain values, `startswith`, `endswith`, `contains` and
-/// keywords produce (one literal with an optional leading and trailing `*`) when the haystack
-/// and the literal are ASCII. This gives the same result as [`match_tokens`], whose sliding
+/// keywords produce (one literal with an optional leading and trailing `*`) when the compared
+/// bytes are ASCII. This gives the same result as [`match_tokens`], whose sliding
 /// window costs O(haystack x literal) for every comparison. `None` means the general matcher
 /// must decide.
 fn match_ascii_literal(tokens: &[WildcardToken], haystack: &str, lowercase: bool) -> Option<bool> {
@@ -209,10 +211,17 @@ fn match_ascii_literal(tokens: &[WildcardToken], haystack: &str, lowercase: bool
         [Star, Pattern(p), Star] => (true, p, true),
         _ => return None,
     };
-    if !haystack.is_ascii() || !literal.iter().all(char::is_ascii) {
+    let haystack = haystack.as_bytes();
+    // Exact and prefix comparisons only read the first literal.len() bytes. Slice bytes
+    // so a boundary inside a UTF-8 character safely falls back to the Unicode matcher.
+    let compared = if leading {
+        haystack
+    } else {
+        haystack.get(..literal.len())?
+    };
+    if !compared.is_ascii() || !literal.iter().all(char::is_ascii) {
         return None;
     }
-    let haystack = haystack.as_bytes();
     // With `lowercase`, the literal was already lowercased when it was tokenized.
     let equal_at = |start: usize| {
         haystack[start..start + literal.len()]
@@ -268,6 +277,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_exact_and_prefix_only_check_the_compared_bytes() {
+        // A non-ASCII byte beyond the prefix must not force a scan of the rest of the field.
+        let text = format!("GET {}日", "x".repeat(65_536));
+        for (pattern, expected) in [("get *", true), ("get ", false), ("put *", false)] {
+            let tokens = tokenize(pattern, true);
+            assert_eq!(match_ascii_literal(&tokens, &text, true), Some(expected));
+        }
+
+        // The byte boundary can land inside a character. The Kelvin sign lowercases to ASCII k.
+        for (pattern, text) in [("k", "K"), ("ak*", "aKabc"), ("*k", "abcK"), ("*k*", "aKb")]
+        {
+            let tokens = tokenize(pattern, true);
+            assert_eq!(match_ascii_literal(&tokens, text, true), None);
+            assert!(match_tokenized(&tokens, text, true));
+            assert!(!match_tokenized(&tokens, text, false));
+        }
+    }
+
+    #[test]
+    fn test_literal_set_uses_a_compact_automaton() {
+        let patterns = [tokenize("*alpha*", true), tokenize("*beta*", true)];
+        let set = LiteralSet::new(patterns.iter().map(Vec::as_slice), true).unwrap();
+        assert!(matches!(
+            set.automaton.kind(),
+            AhoCorasickKind::ContiguousNFA
+        ));
     }
 
     #[test]

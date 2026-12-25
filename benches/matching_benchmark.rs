@@ -1,4 +1,4 @@
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use serde_json::json;
 use sigma_rust::{Event, Rule, check_rule};
 use std::hint::black_box;
@@ -59,5 +59,28 @@ detection:
     });
 }
 
-criterion_group!(benches, rule_match_benchmark);
+fn literal_matching(c: &mut Criterion) {
+    let mut group = c.benchmark_group("literal_miss");
+    for (name, selection) in [
+        ("exact", "Message: needle"),
+        ("prefix", "Message|startswith: needle"),
+        ("contains_any", "Message|contains: [needle, thread, spool]"),
+    ] {
+        let rule = sigma_rust::rule_from_yaml(&format!(
+            "title: Literal benchmark\nlogsource: {{}}\ndetection:\n  s:\n    {selection}\n  condition: s"
+        ))
+        .unwrap();
+        // Only contains_any should need to read the entire field on a first-byte mismatch.
+        for size in [128, 65_536] {
+            let event = Event::from([("Message", "x".repeat(size))]);
+            assert!(!check_rule(&rule, &event));
+            group.bench_with_input(BenchmarkId::new(name, size), &event, |b, event| {
+                b.iter(|| check_rule(black_box(&rule), black_box(event)))
+            });
+        }
+    }
+    group.finish();
+}
+
+criterion_group!(benches, rule_match_benchmark, literal_matching);
 criterion_main!(benches);
