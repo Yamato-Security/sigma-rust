@@ -1,3 +1,5 @@
+use aho_corasick::AhoCorasick;
+
 #[derive(Debug, PartialEq)]
 pub enum WildcardToken {
     Star,
@@ -132,6 +134,9 @@ fn match_tokens(haystack_iterator: impl Iterator<Item = char>, tokens: &[Wildcar
     haystack_iterator.peek().is_none()
 }
 pub(crate) fn match_tokenized(tokens: &[WildcardToken], haystack: &str, lowercase: bool) -> bool {
+    if let Some(result) = match_ascii_literal(tokens, haystack, lowercase) {
+        return result;
+    }
     if lowercase {
         match_tokens(haystack.chars().flat_map(|c| c.to_lowercase()), tokens)
     } else {
@@ -139,9 +144,175 @@ pub(crate) fn match_tokenized(tokens: &[WildcardToken], haystack: &str, lowercas
     }
 }
 
+/// A list of `*literal*` patterns with ASCII literals, searched in one pass. A list of
+/// `contains` values or keywords is otherwise tried one pattern at a time.
+#[derive(Debug)]
+pub(crate) struct LiteralSet {
+    automaton: AhoCorasick,
+    /// The number of token lists the set was built from.
+    pub(crate) len: usize,
+}
+
+impl LiteralSet {
+    /// `None` unless every token list is `*literal*` with an ASCII literal. With
+    /// `lowercase`, the literals must already be lowercase, as `tokenize` makes them.
+    pub(crate) fn new<'a>(
+        token_lists: impl IntoIterator<Item = &'a [WildcardToken]>,
+        lowercase: bool,
+    ) -> Option<Self> {
+        let mut literals = vec![];
+        for tokens in token_lists {
+            match tokens {
+                [
+                    WildcardToken::Star,
+                    WildcardToken::Pattern(p),
+                    WildcardToken::Star,
+                ] if p.iter().all(char::is_ascii) => literals.push(p.iter().collect::<String>()),
+                _ => return None,
+            }
+        }
+        if literals.len() < 2 {
+            return None;
+        }
+        let automaton = AhoCorasick::builder()
+            .ascii_case_insensitive(lowercase)
+            .build(&literals)
+            .ok()?;
+        Some(Self {
+            automaton,
+            len: literals.len(),
+        })
+    }
+
+    /// Whether the haystack contains any literal. `None` for a non-ASCII haystack, whose
+    /// lowercase form can differ in length and must go through the general matcher.
+    pub(crate) fn is_match(&self, haystack: &str) -> Option<bool> {
+        haystack
+            .is_ascii()
+            .then(|| self.automaton.is_match(haystack))
+    }
+}
+
+/// Matches the token shapes that plain values, `startswith`, `endswith`, `contains` and
+/// keywords produce (one literal with an optional leading and trailing `*`) when the haystack
+/// and the literal are ASCII. This gives the same result as [`match_tokens`], whose sliding
+/// window costs O(haystack x literal) for every comparison. `None` means the general matcher
+/// must decide.
+fn match_ascii_literal(tokens: &[WildcardToken], haystack: &str, lowercase: bool) -> Option<bool> {
+    use WildcardToken::{Pattern, Star};
+    let (leading, literal, trailing) = match tokens {
+        [] => return Some(haystack.is_empty()),
+        [Star] => return Some(true),
+        [Pattern(p)] => (false, p, false),
+        [Pattern(p), Star] => (false, p, true),
+        [Star, Pattern(p)] => (true, p, false),
+        [Star, Pattern(p), Star] => (true, p, true),
+        _ => return None,
+    };
+    if !haystack.is_ascii() || !literal.iter().all(char::is_ascii) {
+        return None;
+    }
+    let haystack = haystack.as_bytes();
+    // With `lowercase`, the literal was already lowercased when it was tokenized.
+    let equal_at = |start: usize| {
+        haystack[start..start + literal.len()]
+            .iter()
+            .zip(literal)
+            .all(|(&h, &c)| {
+                let h = if lowercase { h.to_ascii_lowercase() } else { h };
+                h == c as u8
+            })
+    };
+    let Some(last_start) = haystack.len().checked_sub(literal.len()) else {
+        return Some(false);
+    };
+    Some(match (leading, trailing) {
+        (false, false) => last_start == 0 && equal_at(0),
+        (false, true) => equal_at(0),
+        (true, false) => equal_at(last_start),
+        (true, true) => (0..=last_start).any(equal_at),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ascii_literal_fast_path_agrees_with_general_matcher() {
+        let literals = ["", "a", "ab", "aab", "abab", "AbC", "a\\*b", "x?y", "ü"];
+        let haystacks = [
+            "", "a", "A", "ab", "aab", "aaab", "abab", "ababab", "xabcx", "ABC", "aBc", "a*b",
+            "xayb", "über", "aaaa", "b",
+        ];
+        for literal in literals {
+            for shape in ["{}", "{}*", "*{}", "*{}*", "*"] {
+                let pattern = shape.replace("{}", literal);
+                for lowercase in [false, true] {
+                    let tokens = tokenize(&pattern, lowercase);
+                    for haystack in haystacks {
+                        let general = if lowercase {
+                            match_tokens(haystack.chars().flat_map(|c| c.to_lowercase()), &tokens)
+                        } else {
+                            match_tokens(haystack.chars(), &tokens)
+                        };
+                        assert_eq!(
+                            match_tokenized(&tokens, haystack, lowercase),
+                            general,
+                            "pattern {pattern:?}, haystack {haystack:?}, lowercase {lowercase}"
+                        );
+                        if let Some(fast) = match_ascii_literal(&tokens, haystack, lowercase) {
+                            assert_eq!(fast, general, "{pattern:?} {haystack:?} {lowercase}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_literal_set_agrees_with_matching_each_pattern() {
+        let haystacks = [
+            "",
+            "select",
+            "SELECT * FROM",
+            "xUnIoNx",
+            "union",
+            "un ion",
+            "über union",
+            "ÜBER",
+            "a%27b",
+            "%27",
+            "aaab",
+        ];
+        let lists: [&[&str]; 4] = [
+            &["*select*", "*union*", "*%27*"],
+            &["*aab*", "*ab*"],
+            &["*über*", "*union*"],
+            &["*union*", "union*"],
+        ];
+        for list in lists {
+            for lowercase in [false, true] {
+                let tokens: Vec<_> = list.iter().map(|p| tokenize(p, lowercase)).collect();
+                let set = LiteralSet::new(tokens.iter().map(Vec::as_slice), lowercase);
+                let ascii_contains_only = list
+                    .iter()
+                    .all(|p| p.is_ascii() && p.starts_with('*') && p.ends_with('*') && p.len() > 2);
+                assert_eq!(set.is_some(), ascii_contains_only, "{list:?}");
+                for haystack in haystacks {
+                    let each = tokens
+                        .iter()
+                        .any(|t| match_tokenized(t, haystack, lowercase));
+                    match set.as_ref().and_then(|s| s.is_match(haystack)) {
+                        Some(found) => assert_eq!(found, each, "{list:?} {haystack:?} {lowercase}"),
+                        None => assert!(set.is_none() || !haystack.is_ascii()),
+                    }
+                }
+            }
+        }
+        // A single literal gains nothing from a set.
+        assert!(LiteralSet::new([tokenize("*a*", true).as_slice()], true).is_none());
+    }
 
     pub(crate) fn wildcard_match(pattern: &str, haystack: &str) -> bool {
         let tokens = tokenize(pattern, false);

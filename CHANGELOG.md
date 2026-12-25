@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Match plain values, `startswith`, `endswith`, `contains` and keywords against
+  ASCII text without the character-by-character wildcard matcher, and search a
+  list of `contains` values or keywords in one pass. Keywords are tokenized once
+  when the rule is parsed instead of for every field of every event. Results
+  are unchanged. On IIS logs, the 51 IIS rules used by Kumade and Juntei now
+  match about nine times faster. (#21)
+
 ## [0.7.4] - 2026-12-12
 
 ### Fixed

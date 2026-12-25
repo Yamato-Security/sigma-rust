@@ -5,6 +5,7 @@ use crate::error::SelectionError::{
 };
 use crate::event::Event;
 use crate::field::Field;
+use crate::wildcard::{LiteralSet, WildcardToken, tokenize};
 use serde::Deserialize;
 use yaml_serde::Value;
 use yaml_serde::Value::{Mapping, Sequence};
@@ -42,10 +43,30 @@ struct SelectionProxy {
     value: Value,
 }
 
+/// Keywords with their case-insensitive wildcard tokens, parsed once with the rule.
+#[derive(Debug)]
+pub struct Keywords {
+    pub text: Vec<String>,
+    tokens: Vec<Vec<WildcardToken>>,
+    literals: Option<LiteralSet>,
+}
+
+impl Keywords {
+    fn new(text: Vec<String>) -> Self {
+        let tokens: Vec<_> = text.iter().map(|k| tokenize(k, true)).collect();
+        let literals = LiteralSet::new(tokens.iter().map(Vec::as_slice), true);
+        Self {
+            text,
+            tokens,
+            literals,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "SelectionProxy")]
 pub enum Selection {
-    Keyword(Vec<String>),
+    Keyword(Keywords),
     Field(Vec<FieldGroup>),
 }
 
@@ -84,7 +105,7 @@ impl TryFrom<Value> for Selection {
                             }
                         }
                     }
-                    return Ok(Self::Keyword(keywords));
+                    return Ok(Self::Keyword(Keywords::new(keywords)));
                 }
                 // field list selection
                 let mut field_groups = vec![];
@@ -118,9 +139,9 @@ impl TryFrom<Value> for Selection {
 impl Selection {
     pub(crate) fn evaluate(&self, event: &Event) -> bool {
         match &self {
-            Self::Keyword(keywords) => event
+            Self::Keyword(k) => event
                 .values()
-                .any(|v| keywords.iter().any(|kw| v.contains_keyword(kw))),
+                .any(|v| v.contains_any_keyword(&k.tokens, k.literals.as_ref())),
             Self::Field(field_groups) => field_groups.iter().any(|g| g.evaluate(event)),
         }
     }
@@ -136,11 +157,11 @@ mod tests {
 
     #[test]
     fn test_keyword_selection() {
-        let selection = Selection::Keyword(vec![
+        let selection = Selection::Keyword(Keywords::new(vec![
             "test".to_string(),
             "l?nux".to_string(),
             "arch *".to_string(),
-        ]);
+        ]));
 
         let event = Event::from([("key", "test")]);
         assert!(selection.evaluate(&event));
@@ -187,7 +208,7 @@ mod tests {
         let value = Value::from(keywords.clone());
 
         let selection = Selection::try_from(value).unwrap();
-        assert!(matches!(selection, Selection::Keyword(kw) if kw.len() == keywords.len()));
+        assert!(matches!(selection, Selection::Keyword(kw) if kw.text.len() == keywords.len()));
     }
 
     #[test]
@@ -200,9 +221,7 @@ mod tests {
 
         let value: Value = yaml_serde::from_str(yaml).unwrap();
         let selection = Selection::try_from(value).unwrap();
-        assert!(
-            matches!(selection, Selection::Keyword(kw) if kw.len() == 3 && kw[0] == "0" && kw[1] == "6" && kw[2] == "hello")
-        );
+        assert!(matches!(selection, Selection::Keyword(kw) if kw.text == ["0", "6", "hello"]));
     }
 
     #[test]
@@ -276,7 +295,7 @@ mod tests {
                     Some(MatchModifier::Contains)
                 ));
             }
-            Selection::Keyword(_) => {
+            Selection::Keyword(..) => {
                 panic!("wrong mode")
             }
         }
